@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, session } from "@/lib/api";
+import AssistantPanel from "./assistant-panel";
+import Notifications from "./notifications";
 import {
   Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, Building2, Check, CheckCircle2, ChevronDown,
   ChevronRight, CircleHelp, ClipboardList, Clock3, FileText, Filter, Home, ImagePlus, LogOut, Menu,
@@ -14,7 +16,7 @@ type Issue = { id: string; name: string; description: string; defaultPriority: s
 type Category = { id: string; name: string; issues: Issue[] };
 type Ticket = { id: string; ticketNumber: string; description: string; customIssue?: string | null; summary?: string | null; status: string; priority: string; createdAt: string; updatedAt: string; resident: { id: string; name: string; email: string }; category: { name: string }; issue?: { id: string; name: string } | null; department?: { id?: string; name: string } | null; flat: { number: string; floor: { number: number; building: { name: string } } }; assignments: { authority: { id: string; name: string } }[]; attachments: { storagePath: string; fileName: string }[]; updates: { id: string; comment?: string | null; status?: string | null; createdAt: string; actor: { name: string } }[] };
 type Analysis = { category: string; issueName: string | null; priority: string; department: string; summary: string; safetyConcern: boolean; explanation: string; provider: string; isFallback: boolean };
-type Page = "overview" | "complaints" | "new" | "people" | "issues" | "profile";
+type Page = "overview" | "complaints" | "new" | "people" | "issues" | "profile" | "assistant";
 
 const statusLabels: Record<string, string> = { SUBMITTED: "Submitted", UNDER_REVIEW: "Under review", ASSIGNED: "Assigned", IN_PROGRESS: "In progress", RESOLVED: "Resolved", REOPENED: "Reopened" };
 const statusTone: Record<string, string> = { SUBMITTED: "stone", UNDER_REVIEW: "gold", ASSIGNED: "blue", IN_PROGRESS: "sage", RESOLVED: "green", REOPENED: "rose" };
@@ -83,7 +85,7 @@ export default function HomePage() {
   }
   async function signOut() { await fetch("/api/session/logout", { method: "POST" }); setUser(null); setTickets([]); setPage("overview"); }
   const refresh = useCallback(async () => { if (user) await loadData(user); }, [user, loadData]);
-  const navItems = useMemo(() => user?.role === "ADMIN" ? [{ id: "overview" as Page, label: "Overview", icon: Home }, { id: "complaints" as Page, label: "All complaints", icon: ClipboardList, count: total }, { id: "people" as Page, label: "People & teams", icon: Users }, { id: "issues" as Page, label: "Issue catalogue", icon: FileText }] : user?.role === "AUTHORITY" ? [{ id: "overview" as Page, label: "My tasks", icon: Wrench }, { id: "complaints" as Page, label: "Completed", icon: CheckCircle2 }] : [{ id: "overview" as Page, label: "Overview", icon: Home }, { id: "complaints" as Page, label: "My complaints", icon: ClipboardList, count: tickets.length }, { id: "new" as Page, label: "Raise a concern", icon: Plus }], [user, tickets.length, total]);
+  const navItems = useMemo(() => user?.role === "ADMIN" ? [{ id: "overview" as Page, label: "Overview", icon: Home }, { id: "complaints" as Page, label: "All complaints", icon: ClipboardList, count: total }, { id: "assistant" as Page, label: "AI assistant", icon: Sparkles }, { id: "people" as Page, label: "People & teams", icon: Users }, { id: "issues" as Page, label: "Issue catalogue", icon: FileText }] : user?.role === "AUTHORITY" ? [{ id: "overview" as Page, label: "My tasks", icon: Wrench }, { id: "complaints" as Page, label: "Completed", icon: CheckCircle2 }, { id: "assistant" as Page, label: "AI assistant", icon: Sparkles }] : [{ id: "overview" as Page, label: "Overview", icon: Home }, { id: "complaints" as Page, label: "My complaints", icon: ClipboardList, count: tickets.length }, { id: "assistant" as Page, label: "Ask Nivas AI", icon: Sparkles }, { id: "new" as Page, label: "Raise a concern", icon: Plus }], [user, tickets.length, total]);
 
   if (loading) return <div className="loading-screen"><div className="brand-mark"><Building2 size={21}/></div><span>Nivas AI</span></div>;
   if (!user) return <main className="auth-shell">
@@ -118,7 +120,7 @@ export default function HomePage() {
       <button className="side-user" onClick={() => setPage("profile")}><div className="avatar">{initials(user.name)}</div><div className="user-min"><strong>{user.name}</strong><small>{user.role === "ADMIN" ? "Administrator" : user.role === "AUTHORITY" ? user.department?.name ?? "Authority" : currentBuilding ? `${currentBuilding} · ${user.flat?.number}` : "Resident"}</small></div><ChevronDown size={15}/></button>
     </aside>
     {mobileMenu && <button aria-label="Close navigation" className="mobile-scrim" onClick={() => setMobileMenu(false)}/>}
-    <main className="main-area"><header className="topbar"><div className="top-left"><button className="mobile-menu" onClick={() => setMobileMenu(true)} aria-label="Open navigation"><Menu size={21}/></button><div className="crumb"><span>{user.society?.name ?? "Nivas Residency"}</span><ChevronRight size={14}/><strong>{page === "overview" ? user.role === "AUTHORITY" ? "My tasks" : "Overview" : page === "complaints" ? user.role === "ADMIN" ? "All complaints" : user.role === "AUTHORITY" ? "Completed tasks" : "My complaints" : page === "new" ? "New complaint" : page === "people" ? "People & teams" : page === "issues" ? "Issue catalogue" : "My profile"}</strong></div></div><div className="top-actions"><span className="today-label">{new Date().toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" })}</span><button className="top-avatar" onClick={() => setPage("profile")} aria-label="Open profile">{initials(user.name)}</button></div></header>
+    <main className="main-area"><header className="topbar"><div className="top-left"><button className="mobile-menu" onClick={() => setMobileMenu(true)} aria-label="Open navigation"><Menu size={21}/></button><div className="crumb"><span>{user.society?.name ?? "Nivas Residency"}</span><ChevronRight size={14}/><strong>{page === "overview" ? user.role === "AUTHORITY" ? "My tasks" : "Overview" : page === "assistant" ? "Nivas AI assistant" : page === "complaints" ? user.role === "ADMIN" ? "All complaints" : user.role === "AUTHORITY" ? "Completed tasks" : "My complaints" : page === "new" ? "New complaint" : page === "people" ? "People & teams" : page === "issues" ? "Issue catalogue" : "My profile"}</strong></div></div><div className="top-actions"><span className="today-label">{new Date().toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" })}</span><Notifications onOpenWork={() => setPage(user.role === "AUTHORITY" ? "overview" : "complaints")}/><button className="top-avatar" onClick={() => setPage("profile")} aria-label="Open profile">{initials(user.name)}</button></div></header>
       <div className="page-content">
         {error && <div className="alert error page-alert"><CircleHelp size={16}/>{error}<button onClick={() => setError("")}><X size={15}/></button></div>}
         {notice && <div className="alert success page-alert"><CheckCircle2 size={16}/>{notice}<button onClick={() => setNotice("")}><X size={15}/></button></div>}
@@ -128,6 +130,7 @@ export default function HomePage() {
         {page === "people" && <PeoplePage people={people} departments={people.departments} categories={categories} structure={structure} refresh={refresh}/>} 
         {page === "issues" && <IssuesPage refresh={refresh}/>} 
         {page === "profile" && <Profile user={user} signOut={signOut}/>} 
+        {page === "assistant" && <AssistantPanel role={user.role} name={user.name}/>}
       </div>
       <footer className="page-footer"><span>Made for better community living <span className="footer-heart">♥</span></span><span>Nivas AI <i>·</i> Secure community portal</span></footer>
     </main>

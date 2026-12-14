@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
-import { Priority, Role, TicketStatus } from "@prisma/client";
+import { ConversationLanguage, Priority, Role, TicketStatus } from "@prisma/client";
 import { prisma } from "../lib/prisma";
 import { allowRoles, requireAuth } from "../middleware/auth";
 import { analyzeComplaint } from "../services/ai";
@@ -38,7 +38,7 @@ apiRouter.post("/ai/analyze", async (req, res, next) => {
   try {
     const { description } = z.object({ description: z.string().min(10).max(5000) }).parse(req.body);
     const rows = await prisma.issueKnowledgeBase.findMany({ where: { societyId: req.user!.societyId, active: true }, include: { category: true, department: true } });
-    const analysis = await analyzeComplaint(description, rows.map((row) => ({ name: row.name, category: row.category.name, department: row.department.name })));
+    const analysis = await analyzeComplaint(description, rows.map((row) => ({ name: row.name, category: row.category.name, department: row.department.name, description: row.description })));
     res.json(analysis);
   } catch (e) { next(e); }
 });
@@ -75,7 +75,7 @@ apiRouter.post("/tickets", async (req, res, next) => {
     const issue = input.issueId ? await prisma.issueKnowledgeBase.findFirst({ where: { id: input.issueId, societyId: req.user!.societyId, categoryId: category.id, active: true } }) : null;
     if (input.issueId && !issue) return res.status(400).json({ error: "Invalid issue" });
     if (input.departmentId && !await prisma.department.findFirst({ where: { id: input.departmentId, societyId: req.user!.societyId } })) return res.status(400).json({ error: "Invalid department" });
-    const parsedAI = input.aiAnalysis ? z.object({ category: z.string(), issueName: z.string().nullable(), priority: z.nativeEnum(Priority), department: z.string(), summary: z.string(), safetyConcern: z.boolean(), explanation: z.string(), provider: z.string(), isFallback: z.boolean() }).safeParse(input.aiAnalysis) : null;
+    const parsedAI = input.aiAnalysis ? z.object({ category: z.string(), issueName: z.string().nullable(), priority: z.nativeEnum(Priority), department: z.string(), summary: z.string(), safetyConcern: z.boolean(), explanation: z.string(), confidence: z.number().min(0).max(1).default(0.5), missingInformation: z.array(z.string()).default([]), followUpQuestions: z.array(z.string()).default([]), relatedTicketIds: z.array(z.string()).default([]), recommendedNextAction: z.string().default("Review the complaint"), provider: z.string(), isFallback: z.boolean() }).safeParse(input.aiAnalysis) : null;
     const nowYear = new Date().getUTCFullYear();
     const ticket = await prisma.$transaction(async (tx) => {
       const counter = await tx.ticketCounter.upsert({ where: { societyId_year: { societyId: req.user!.societyId, year: nowYear } }, create: { societyId: req.user!.societyId, year: nowYear, value: 1 }, update: { value: { increment: 1 } } });
@@ -85,7 +85,7 @@ apiRouter.post("/tickets", async (req, res, next) => {
         departmentId: input.departmentId ?? issue?.departmentId, status: TicketStatus.SUBMITTED,
         attachments: { create: input.attachments }, updates: { create: { actorId: resident.id, status: TicketStatus.SUBMITTED, comment: "Complaint submitted" } },
       } });
-      if (parsedAI?.success) await tx.aIAnalysis.create({ data: { ticketId: created.id, input: input.description, ...parsedAI.data } });
+      if (parsedAI?.success) await tx.aIAnalysis.create({ data: { ticketId: created.id, input: input.description, ...parsedAI.data, language: ConversationLanguage.ENGLISH } });
       return created;
     });
     res.status(201).json(await prisma.ticket.findUnique({ where: { id: ticket.id }, include: ticketInclude }));

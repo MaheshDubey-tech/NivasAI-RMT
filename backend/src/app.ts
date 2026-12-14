@@ -3,6 +3,7 @@ import express from "express";
 import { authRouter } from "./routes/auth";
 import { apiRouter } from "./routes/api";
 import { ZodError } from "zod";
+import { assistantRouter } from "./routes/assistant";
 
 export const app = express();
 
@@ -15,6 +16,7 @@ app.get("/health", (_request, response) => {
 });
 
 app.use("/api/v1/auth", authRouter);
+app.use("/api/v1/assistant", assistantRouter);
 app.use("/api/v1", apiRouter);
 
 app.use((_request, response) => {
@@ -23,6 +25,7 @@ app.use((_request, response) => {
 
 app.use((error: unknown, _request: express.Request, response: express.Response, _next: express.NextFunction) => {
   if (error instanceof ZodError) return response.status(400).json({ error: "Please check the submitted information", details: error.issues.map((item) => ({ field: item.path.join("."), message: item.message })) });
+  if (error instanceof Error && "statusCode" in error && typeof error.statusCode === "number") return response.status(error.statusCode).json({ error: error.message, code: "code" in error ? error.code : undefined });
   if (error instanceof Error && error.name === "MulterError") return response.status(400).json({ error: error.message });
   if (error instanceof Error && error.message === "Only JPG, PNG and WEBP photos are supported") return response.status(400).json({ error: error.message });
   console.error("Request failed", error);

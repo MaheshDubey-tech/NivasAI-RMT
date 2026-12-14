@@ -29,18 +29,56 @@ enum Priority {
   URGENT
 }
 
+enum ConversationLanguage {
+  ENGLISH
+  HINDI
+  HINGLISH
+}
+
+enum ConversationMessageRole {
+  USER
+  ASSISTANT
+  TOOL
+}
+
+enum AIActionStatus {
+  PREPARED
+  AWAITING_CONFIRMATION
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
+enum VoiceSessionStatus {
+  CREATED
+  CONNECTED
+  ENDED
+  ERROR
+}
+
+enum NotificationType {
+  ASSIGNED
+  REMINDER
+  STATUS_UPDATE
+  AI_REVIEW
+}
+
 model Society {
-  id          String               @id @default(cuid())
-  name        String
-  slug        String               @unique
-  createdAt   DateTime             @default(now())
-  buildings   Building[]
-  departments Department[]
-  users       User[]
-  categories  IssueCategory[]
-  issues      IssueKnowledgeBase[]
-  tickets     Ticket[]
-  counters    TicketCounter[]
+  id            String               @id @default(cuid())
+  name          String
+  slug          String               @unique
+  createdAt     DateTime             @default(now())
+  buildings     Building[]
+  departments   Department[]
+  users         User[]
+  categories    IssueCategory[]
+  issues        IssueKnowledgeBase[]
+  tickets       Ticket[]
+  counters      TicketCounter[]
+  conversations Conversation[]
+  actions       AIActionLog[]
+  voiceSessions VoiceSession[]
+  notifications AppNotification[]
 }
 
 model Building {
@@ -87,23 +125,28 @@ model Department {
 }
 
 model User {
-  id              String             @id @default(cuid())
-  name            String
-  email           String
-  phone           String?
-  passwordHash    String
-  role            Role
-  societyId       String
-  society         Society            @relation(fields: [societyId], references: [id], onDelete: Cascade)
-  flatId          String?
-  flat            Flat?              @relation(fields: [flatId], references: [id], onDelete: SetNull)
-  departmentId    String?
-  department      Department?        @relation(fields: [departmentId], references: [id], onDelete: SetNull)
-  residentTickets Ticket[]           @relation("TicketResident")
-  updates         TicketUpdate[]
-  assignments     TicketAssignment[]
-  createdAt       DateTime           @default(now())
-  updatedAt       DateTime           @updatedAt
+  id                String               @id @default(cuid())
+  name              String
+  email             String
+  phone             String?
+  passwordHash      String
+  role              Role
+  societyId         String
+  society           Society              @relation(fields: [societyId], references: [id], onDelete: Cascade)
+  flatId            String?
+  flat              Flat?                @relation(fields: [flatId], references: [id], onDelete: SetNull)
+  departmentId      String?
+  department        Department?          @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  residentTickets   Ticket[]             @relation("TicketResident")
+  updates           TicketUpdate[]
+  assignments       TicketAssignment[]
+  preferredLanguage ConversationLanguage @default(ENGLISH)
+  conversations     Conversation[]
+  actions           AIActionLog[]
+  voiceSessions     VoiceSession[]
+  notifications     AppNotification[]
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
 
   @@unique([societyId, email])
   @@index([societyId, role])
@@ -149,31 +192,34 @@ model TicketCounter {
 }
 
 model Ticket {
-  id           String              @id @default(cuid())
-  ticketNumber String              @unique
-  societyId    String
-  society      Society             @relation(fields: [societyId], references: [id], onDelete: Cascade)
-  residentId   String
-  resident     User                @relation("TicketResident", fields: [residentId], references: [id])
-  flatId       String
-  flat         Flat                @relation(fields: [flatId], references: [id])
-  categoryId   String
-  category     IssueCategory       @relation(fields: [categoryId], references: [id])
-  issueId      String?
-  issue        IssueKnowledgeBase? @relation(fields: [issueId], references: [id], onDelete: SetNull)
-  customIssue  String?
-  description  String
-  summary      String?
-  priority     Priority            @default(MEDIUM)
-  status       TicketStatus        @default(SUBMITTED)
-  departmentId String?
-  department   Department?         @relation(fields: [departmentId], references: [id], onDelete: SetNull)
-  assignments  TicketAssignment[]
-  updates      TicketUpdate[]
-  attachments  TicketAttachment[]
-  analyses     AIAnalysis[]
-  createdAt    DateTime            @default(now())
-  updatedAt    DateTime            @updatedAt
+  id            String              @id @default(cuid())
+  ticketNumber  String              @unique
+  societyId     String
+  society       Society             @relation(fields: [societyId], references: [id], onDelete: Cascade)
+  residentId    String
+  resident      User                @relation("TicketResident", fields: [residentId], references: [id])
+  flatId        String
+  flat          Flat                @relation(fields: [flatId], references: [id])
+  categoryId    String
+  category      IssueCategory       @relation(fields: [categoryId], references: [id])
+  issueId       String?
+  issue         IssueKnowledgeBase? @relation(fields: [issueId], references: [id], onDelete: SetNull)
+  customIssue   String?
+  description   String
+  summary       String?
+  priority      Priority            @default(MEDIUM)
+  status        TicketStatus        @default(SUBMITTED)
+  departmentId  String?
+  department    Department?         @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  assignments   TicketAssignment[]
+  updates       TicketUpdate[]
+  attachments   TicketAttachment[]
+  analyses      AIAnalysis[]
+  conversations Conversation[]
+  actions       AIActionLog[]
+  notifications AppNotification[]
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
 
   @@index([societyId, status, createdAt])
   @@index([residentId, createdAt])
@@ -216,20 +262,127 @@ model TicketAttachment {
 }
 
 model AIAnalysis {
-  id            String   @id @default(cuid())
-  ticketId      String?
-  ticket        Ticket?  @relation(fields: [ticketId], references: [id], onDelete: SetNull)
-  input         String
-  category      String?
-  issueName     String?
-  priority      Priority
-  department    String?
-  summary       String
-  safetyConcern Boolean  @default(false)
-  explanation   String?
-  provider      String
-  isFallback    Boolean  @default(false)
-  createdAt     DateTime @default(now())
+  id                    String               @id @default(cuid())
+  ticketId              String?
+  ticket                Ticket?              @relation(fields: [ticketId], references: [id], onDelete: SetNull)
+  input                 String
+  category              String?
+  issueName             String?
+  priority              Priority
+  department            String?
+  summary               String
+  safetyConcern         Boolean              @default(false)
+  explanation           String?
+  confidence            Float                @default(0.5)
+  urgency               String?
+  missingInformation    Json?
+  followUpQuestions     Json?
+  relatedTicketIds      String[]             @default([])
+  recommendedNextAction String?
+  language              ConversationLanguage @default(ENGLISH)
+  provider              String
+  isFallback            Boolean              @default(false)
+  createdAt             DateTime             @default(now())
 
   @@index([ticketId, createdAt])
+}
+
+model Conversation {
+  id            String                @id @default(cuid())
+  societyId     String
+  society       Society               @relation(fields: [societyId], references: [id], onDelete: Cascade)
+  userId        String
+  user          User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ticketId      String?
+  ticket        Ticket?               @relation(fields: [ticketId], references: [id], onDelete: SetNull)
+  title         String?
+  language      ConversationLanguage  @default(ENGLISH)
+  messages      ConversationMessage[]
+  actions       AIActionLog[]
+  voiceSessions VoiceSession[]
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+
+  @@index([societyId, userId, updatedAt])
+  @@index([ticketId])
+}
+
+model ConversationMessage {
+  id              String                  @id @default(cuid())
+  conversationId  String
+  conversation    Conversation            @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role            ConversationMessageRole
+  content         String                  @db.Text
+  language        ConversationLanguage    @default(ENGLISH)
+  clientMessageId String?
+  toolName        String?
+  toolCallId      String?
+  metadata        Json?
+  createdAt       DateTime                @default(now())
+
+  @@unique([conversationId, clientMessageId])
+  @@index([conversationId, createdAt])
+}
+
+model AIActionLog {
+  id             String         @id @default(cuid())
+  societyId      String
+  society        Society        @relation(fields: [societyId], references: [id], onDelete: Cascade)
+  actorId        String
+  actor          User           @relation(fields: [actorId], references: [id], onDelete: Cascade)
+  conversationId String?
+  conversation   Conversation?  @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  ticketId       String?
+  ticket         Ticket?        @relation(fields: [ticketId], references: [id], onDelete: SetNull)
+  toolName       String
+  status         AIActionStatus @default(PREPARED)
+  arguments      Json
+  result         Json?
+  errorCode      String?
+  idempotencyKey String?
+  createdAt      DateTime       @default(now())
+  finishedAt     DateTime?
+
+  @@unique([actorId, idempotencyKey])
+  @@index([societyId, actorId, createdAt])
+  @@index([ticketId, createdAt])
+}
+
+model VoiceSession {
+  id                String               @id @default(cuid())
+  societyId         String
+  society           Society              @relation(fields: [societyId], references: [id], onDelete: Cascade)
+  userId            String
+  user              User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversationId    String?
+  conversation      Conversation?        @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  provider          String               @default("openai")
+  providerSessionId String?
+  model             String
+  language          ConversationLanguage @default(ENGLISH)
+  status            VoiceSessionStatus   @default(CREATED)
+  createdAt         DateTime             @default(now())
+  startedAt         DateTime?
+  endedAt           DateTime?
+
+  @@index([societyId, userId, createdAt])
+}
+
+model AppNotification {
+  id        String           @id @default(cuid())
+  societyId String
+  society   Society          @relation(fields: [societyId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ticketId  String?
+  ticket    Ticket?          @relation(fields: [ticketId], references: [id], onDelete: SetNull)
+  type      NotificationType
+  title     String
+  body      String           @db.Text
+  link      String?
+  readAt    DateTime?
+  createdAt DateTime         @default(now())
+
+  @@index([userId, readAt, createdAt])
+  @@index([societyId, createdAt])
 }
