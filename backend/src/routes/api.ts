@@ -4,14 +4,13 @@ import path from "node:path";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import bcrypt from "bcryptjs";
-import { ConversationLanguage, Priority, Role, TicketStatus } from "@prisma/client";
+import { ConversationLanguage, Prisma, Priority, Role, TicketStatus } from "@prisma/client";
 import { prisma } from "../lib/prisma";
-import { allowRoles, requireAuth } from "../middleware/auth";
+import { allowRoles, requireDemoRole } from "../middleware/auth";
 import { analyzeComplaint } from "../services/ai";
 
 export const apiRouter = Router();
-apiRouter.use(requireAuth);
+apiRouter.use(requireDemoRole);
 const admin = [Role.ADMIN];
 const userBrief = { id: true, name: true, email: true } as const;
 const ticketInclude = {
@@ -19,6 +18,15 @@ const ticketInclude = {
   department: true, assignments: { where: { endedAt: null }, include: { authority: { select: userBrief } } },
   attachments: true, updates: { orderBy: { createdAt: "desc" as const }, include: { actor: { select: userBrief } } },
 };
+
+// Public ticket numbers and internal priority are administrator-only fields.
+// Keep the opaque database id for authorized detail/update requests, but never
+// expose the human-readable ticket number or priority to residents/authorities.
+function visibleTicket<T extends { ticketNumber: string; priority: Priority }>(ticket: T, role: Role) {
+  if (role === Role.ADMIN) return ticket;
+  const { ticketNumber: _ticketNumber, priority: _priority, ...visible } = ticket;
+  return visible;
+}
 
 apiRouter.get("/society/structure", async (req, res, next) => {
   try {
@@ -39,7 +47,9 @@ apiRouter.post("/ai/analyze", async (req, res, next) => {
     const { description } = z.object({ description: z.string().min(10).max(5000) }).parse(req.body);
     const rows = await prisma.issueKnowledgeBase.findMany({ where: { societyId: req.user!.societyId, active: true }, include: { category: true, department: true } });
     const analysis = await analyzeComplaint(description, rows.map((row) => ({ name: row.name, category: row.category.name, department: row.department.name, description: row.description })));
-    res.json(analysis);
+    if (req.user!.role === Role.ADMIN) return res.json(analysis);
+    const { priority: _priority, explanation: _explanation, recommendedNextAction: _recommendedNextAction, relatedTicketIds: _relatedTicketIds, ...residentAnalysis } = analysis;
+    res.json(residentAnalysis);
   } catch (e) { next(e); }
 });
 
@@ -67,7 +77,14 @@ apiRouter.get("/attachments/:fileName", async (req, res, next) => {
 apiRouter.post("/tickets", async (req, res, next) => {
   try {
     if (req.user!.role !== Role.RESIDENT) return res.status(403).json({ error: "Residents submit complaints" });
-    const input = z.object({ categoryId: z.string(), issueId: z.string().optional(), customIssue: z.string().max(120).optional(), description: z.string().min(10).max(5000), priority: z.nativeEnum(Priority).optional(), departmentId: z.string().optional(), aiAnalysis: z.record(z.unknown()).optional(), attachments: z.array(z.object({ fileName: z.string(), mimeType: z.string(), storagePath: z.string().startsWith("/api/v1/attachments/") })).max(4).default([]) }).refine((v) => !!v.issueId || !!v.customIssue, "Select an issue or enter a custom issue").parse(req.body);
+    const input = z.object({ submissionKey: z.string().uuid().optional(), categoryId: z.string(), issueId: z.string().optional(), customIssue: z.string().max(120).optional(), description: z.string().min(10).max(5000), priority: z.nativeEnum(Priority).optional(), departmentId: z.string().optional(), aiAnalysis: z.record(z.unknown()).optional(), attachments: z.array(z.object({ fileName: z.string(), mimeType: z.string(), storagePath: z.string().startsWith("/api/v1/attachments/") })).max(4).default([]) }).refine((v) => !!v.issueId || !!v.customIssue, "Select an issue or enter a custom issue").parse(req.body);
+    if (input.submissionKey) {
+      const existingSubmission = await prisma.ticket.findUnique({ where: { submissionKey: input.submissionKey }, include: ticketInclude });
+      if (existingSubmission) {
+        if (existingSubmission.residentId !== req.user!.id || existingSubmission.societyId !== req.user!.societyId) return res.status(409).json({ error: "Submission key is invalid" });
+        return res.status(200).json(visibleTicket(existingSubmission, req.user!.role));
+      }
+    }
     const resident = await prisma.user.findUnique({ where: { id: req.user!.id } });
     if (!resident?.flatId) return res.status(400).json({ error: "Your profile needs a flat before submitting a complaint" });
     const category = await prisma.issueCategory.findFirst({ where: { id: input.categoryId, societyId: req.user!.societyId } });
@@ -75,27 +92,38 @@ apiRouter.post("/tickets", async (req, res, next) => {
     const issue = input.issueId ? await prisma.issueKnowledgeBase.findFirst({ where: { id: input.issueId, societyId: req.user!.societyId, categoryId: category.id, active: true } }) : null;
     if (input.issueId && !issue) return res.status(400).json({ error: "Invalid issue" });
     if (input.departmentId && !await prisma.department.findFirst({ where: { id: input.departmentId, societyId: req.user!.societyId } })) return res.status(400).json({ error: "Invalid department" });
-    const parsedAI = input.aiAnalysis ? z.object({ category: z.string(), issueName: z.string().nullable(), priority: z.nativeEnum(Priority), department: z.string(), summary: z.string(), safetyConcern: z.boolean(), explanation: z.string(), confidence: z.number().min(0).max(1).default(0.5), missingInformation: z.array(z.string()).default([]), followUpQuestions: z.array(z.string()).default([]), relatedTicketIds: z.array(z.string()).default([]), recommendedNextAction: z.string().default("Review the complaint"), provider: z.string(), isFallback: z.boolean() }).safeParse(input.aiAnalysis) : null;
+    const activeIssues = await prisma.issueKnowledgeBase.findMany({ where: { societyId: req.user!.societyId, active: true }, include: { category: true, department: true } });
+    const privateAnalysis = req.user!.role === Role.RESIDENT && input.aiAnalysis
+      ? await analyzeComplaint(input.description, activeIssues.map((row) => ({ name: row.name, category: row.category.name, department: row.department.name, description: row.description })))
+      : input.aiAnalysis;
+    const parsedAI = privateAnalysis ? z.object({ category: z.string(), issueName: z.string().nullable(), priority: z.nativeEnum(Priority), department: z.string(), summary: z.string(), safetyConcern: z.boolean(), explanation: z.string(), confidence: z.number().min(0).max(1).default(0.5), missingInformation: z.array(z.string()).default([]), followUpQuestions: z.array(z.string()).default([]), relatedTicketIds: z.array(z.string()).default([]), recommendedNextAction: z.string().default("Review the complaint"), provider: z.string(), isFallback: z.boolean() }).safeParse(privateAnalysis) : null;
     const nowYear = new Date().getUTCFullYear();
     const ticket = await prisma.$transaction(async (tx) => {
       const counter = await tx.ticketCounter.upsert({ where: { societyId_year: { societyId: req.user!.societyId, year: nowYear } }, create: { societyId: req.user!.societyId, year: nowYear, value: 1 }, update: { value: { increment: 1 } } });
       const created = await tx.ticket.create({ data: {
-        ticketNumber: `NIV-${nowYear}-${String(counter.value).padStart(4, "0")}`, societyId: req.user!.societyId, residentId: resident.id, flatId: resident.flatId!, categoryId: category.id,
-        issueId: issue?.id, customIssue: input.customIssue, description: input.description, summary: parsedAI?.success ? parsedAI.data.summary : undefined, priority: input.priority ?? issue?.defaultPriority ?? Priority.MEDIUM,
+        ticketNumber: `NIV-${nowYear}-${String(counter.value).padStart(4, "0")}`, submissionKey: input.submissionKey, societyId: req.user!.societyId, residentId: resident.id, flatId: resident.flatId!, categoryId: category.id,
+        issueId: issue?.id, customIssue: input.customIssue, description: input.description, summary: parsedAI?.success ? parsedAI.data.summary : undefined, priority: req.user!.role === Role.RESIDENT ? (parsedAI?.success ? parsedAI.data.priority : issue?.defaultPriority ?? Priority.MEDIUM) : input.priority ?? issue?.defaultPriority ?? Priority.MEDIUM,
         departmentId: input.departmentId ?? issue?.departmentId, status: TicketStatus.SUBMITTED,
         attachments: { create: input.attachments }, updates: { create: { actorId: resident.id, status: TicketStatus.SUBMITTED, comment: "Complaint submitted" } },
       } });
       if (parsedAI?.success) await tx.aIAnalysis.create({ data: { ticketId: created.id, input: input.description, ...parsedAI.data, language: ConversationLanguage.ENGLISH } });
       return created;
     });
-    res.status(201).json(await prisma.ticket.findUnique({ where: { id: ticket.id }, include: ticketInclude }));
-  } catch (e) { next(e); }
+    const created = await prisma.ticket.findUnique({ where: { id: ticket.id }, include: ticketInclude });
+    res.status(201).json(created ? visibleTicket(created, req.user!.role) : null);
+  } catch (e) {
+    if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002" && typeof req.body?.submissionKey === "string") {
+      const existing = await prisma.ticket.findUnique({ where: { submissionKey: req.body.submissionKey }, include: ticketInclude });
+      if (existing && existing.residentId === req.user!.id && existing.societyId === req.user!.societyId) return res.status(200).json(visibleTicket(existing, req.user!.role));
+    }
+    next(e);
+  }
 });
 
 apiRouter.get("/tickets/mine", async (req, res, next) => {
   try {
     const tickets = await prisma.ticket.findMany({ where: { societyId: req.user!.societyId, residentId: req.user!.id }, include: ticketInclude, orderBy: { updatedAt: "desc" } });
-    res.json(tickets);
+    res.json(tickets.map((ticket) => visibleTicket(ticket, req.user!.role)));
   } catch (e) { next(e); }
 });
 
@@ -105,8 +133,27 @@ apiRouter.get("/tickets/:id", async (req, res, next) => {
     if (!ticket) return res.status(404).json({ error: "Complaint not found" });
     if (req.user!.role === Role.RESIDENT && ticket.residentId !== req.user!.id) return res.status(403).json({ error: "Access denied" });
     if (req.user!.role === Role.AUTHORITY && !ticket.assignments.some((a) => a.authorityId === req.user!.id)) return res.status(403).json({ error: "This complaint is not assigned to you" });
-    res.json(ticket);
+    res.json(visibleTicket(ticket, req.user!.role));
   } catch (e) { next(e); }
+});
+
+apiRouter.post("/tickets/:id/updates", async (req, res, next) => {
+  try {
+    if (req.user!.role !== Role.RESIDENT) return res.status(403).json({ error: "Residents can comment only on their own complaints" });
+    const input = z.object({ comment: z.string().trim().min(2).max(1000), reopen: z.boolean().default(false) }).parse(req.body);
+    const ticket = await prisma.ticket.findFirst({ where: { id: req.params.id, societyId: req.user!.societyId, residentId: req.user!.id } });
+    if (!ticket) return res.status(404).json({ error: "Your complaint was not found" });
+    if (input.reopen && (ticket.status !== TicketStatus.RESOLVED || Date.now() - ticket.updatedAt.getTime() > 30 * 24 * 60 * 60 * 1000)) return res.status(409).json({ error: "Only complaints resolved in the last 30 days can be reopened" });
+    const result = await prisma.$transaction(async (tx) => {
+      const status = input.reopen ? TicketStatus.REOPENED : undefined;
+      await tx.ticketUpdate.create({ data: { ticketId: ticket.id, actorId: req.user!.id, status, comment: input.comment } });
+      if (status) await tx.ticket.update({ where: { id: ticket.id }, data: { status } });
+      const administrators = await tx.user.findMany({ where: { societyId: req.user!.societyId, role: Role.ADMIN }, select: { id: true } });
+      if (administrators.length) await tx.appNotification.createMany({ data: administrators.map((adminUser) => ({ societyId: req.user!.societyId, userId: adminUser.id, ticketId: ticket.id, type: status ? "STATUS_UPDATE" as const : "AI_REVIEW" as const, title: status ? "Complaint reopened" : "New resident comment", body: `${ticket.ticketNumber}: ${input.comment.slice(0, 220)}`, link: `/tickets/${ticket.id}` })) });
+      return tx.ticket.findUnique({ where: { id: ticket.id }, include: ticketInclude });
+    });
+    res.json(result ? visibleTicket(result, req.user!.role) : null);
+  } catch (error) { next(error); }
 });
 
 apiRouter.get("/admin/dashboard", allowRoles(...admin), async (req, res, next) => {
@@ -122,8 +169,8 @@ apiRouter.get("/admin/dashboard", allowRoles(...admin), async (req, res, next) =
 
 apiRouter.get("/admin/tickets", allowRoles(...admin), async (req, res, next) => {
   try {
-    const q = z.object({ status: z.nativeEnum(TicketStatus).optional(), search: z.string().max(100).optional() }).parse(req.query);
-    const tickets = await prisma.ticket.findMany({ where: { societyId: req.user!.societyId, status: q.status, OR: q.search ? [{ ticketNumber: { contains: q.search, mode: "insensitive" } }, { description: { contains: q.search, mode: "insensitive" } }, { resident: { name: { contains: q.search, mode: "insensitive" } } }] : undefined }, include: ticketInclude, orderBy: { updatedAt: "desc" }, take: 100 });
+    const q = z.object({ status: z.nativeEnum(TicketStatus).optional(), priority: z.nativeEnum(Priority).optional(), categoryId: z.string().optional(), departmentId: z.string().optional(), buildingId: z.string().optional(), search: z.string().max(100).optional(), take: z.coerce.number().int().min(1).max(100).default(50), skip: z.coerce.number().int().min(0).default(0) }).parse(req.query);
+    const tickets = await prisma.ticket.findMany({ where: { societyId: req.user!.societyId, status: q.status, priority: q.priority, categoryId: q.categoryId, departmentId: q.departmentId, flat: q.buildingId ? { floor: { buildingId: q.buildingId } } : undefined, OR: q.search ? [{ ticketNumber: { contains: q.search, mode: "insensitive" } }, { description: { contains: q.search, mode: "insensitive" } }, { resident: { name: { contains: q.search, mode: "insensitive" } } }] : undefined }, include: ticketInclude, orderBy: { updatedAt: "desc" }, take: q.take, skip: q.skip });
     res.json(tickets);
   } catch (e) { next(e); }
 });
@@ -159,6 +206,8 @@ apiRouter.post("/admin/tickets/:id/assign", allowRoles(...admin), async (req, re
       await tx.ticketAssignment.create({ data: { ticketId: ticket.id, authorityId, assignedBy: req.user!.id } });
       await tx.ticket.update({ where: { id: ticket.id }, data: { status: TicketStatus.ASSIGNED, departmentId: departmentId ?? authority.departmentId } });
       await tx.ticketUpdate.create({ data: { ticketId: ticket.id, actorId: req.user!.id, status: TicketStatus.ASSIGNED, comment: `Assigned to ${authority.name}` } });
+      await tx.appNotification.create({ data: { societyId: req.user!.societyId, userId: authority.id, ticketId: ticket.id, type: "ASSIGNED", title: "New maintenance task", body: "A new complaint has been assigned to you.", link: `/tickets/${ticket.id}` } });
+      await tx.appNotification.create({ data: { societyId: req.user!.societyId, userId: ticket.residentId, ticketId: ticket.id, type: "STATUS_UPDATE", title: "Complaint assigned", body: `Your complaint has been assigned to ${authority.name}.`, link: `/tickets/${ticket.id}` } });
     });
     res.json(await prisma.ticket.findUnique({ where: { id: ticket.id }, include: ticketInclude }));
   } catch (e) { next(e); }
@@ -167,7 +216,7 @@ apiRouter.post("/admin/tickets/:id/assign", allowRoles(...admin), async (req, re
 apiRouter.get("/admin/people", allowRoles(...admin), async (req, res, next) => {
   try {
     const [users, departments] = await Promise.all([
-      prisma.user.findMany({ where: { societyId: req.user!.societyId }, select: { id: true, name: true, email: true, role: true, department: true, flat: { include: { floor: { include: { building: true } } } } }, orderBy: [{ role: "asc" }, { name: "asc" }] }),
+      prisma.user.findMany({ where: { societyId: req.user!.societyId }, select: { id: true, name: true, email: true, phone: true, role: true, department: true, flat: { include: { floor: { include: { building: true } } } } }, orderBy: [{ role: "asc" }, { name: "asc" }] }),
       prisma.department.findMany({ where: { societyId: req.user!.societyId }, orderBy: { name: "asc" } }),
     ]);
     res.json({ users, departments });
@@ -176,13 +225,24 @@ apiRouter.get("/admin/people", allowRoles(...admin), async (req, res, next) => {
 
 apiRouter.post("/admin/people", allowRoles(...admin), async (req, res, next) => {
   try {
-    const input = z.object({ name: z.string().min(2).max(100), email: z.string().email(), password: z.string().min(8), role: z.enum([Role.RESIDENT, Role.AUTHORITY]), flatId: z.string().optional(), departmentId: z.string().optional() }).parse(req.body);
+    const input = z.object({ name: z.string().min(2).max(100), email: z.string().email(), phone: z.string().regex(/^\+[1-9]\d{7,14}$/).optional(), role: z.enum([Role.RESIDENT, Role.AUTHORITY]), flatId: z.string().optional(), departmentId: z.string().optional() }).parse(req.body);
     if (input.role === Role.RESIDENT && !input.flatId) return res.status(400).json({ error: "Residents need a flat assignment" });
     if (input.role === Role.AUTHORITY && !input.departmentId) return res.status(400).json({ error: "Authorities need a department" });
     if (input.flatId && !await prisma.flat.findFirst({ where: { id: input.flatId, floor: { building: { societyId: req.user!.societyId } } } })) return res.status(400).json({ error: "Select a flat in this society" });
     if (input.departmentId && !await prisma.department.findFirst({ where: { id: input.departmentId, societyId: req.user!.societyId } })) return res.status(400).json({ error: "Select a department in this society" });
-    const person = await prisma.user.create({ data: { ...input, email: input.email.toLowerCase(), passwordHash: await bcrypt.hash(input.password, 12), societyId: req.user!.societyId } });
-    res.status(201).json({ id: person.id, name: person.name, email: person.email, role: person.role });
+    const person = await prisma.user.create({ data: { ...input, email: input.email.toLowerCase(), societyId: req.user!.societyId } });
+    res.status(201).json({ id: person.id, name: person.name, email: person.email, phone: person.phone, role: person.role });
+  } catch (e) { next(e); }
+});
+
+apiRouter.patch("/admin/people/:id/phone", allowRoles(...admin), async (req, res, next) => {
+  try {
+    const { phone } = z.object({ phone: z.string().regex(/^\+[1-9]\d{7,14}$/) }).parse(req.body);
+    const person = await prisma.user.findFirst({ where: { id: req.params.id, societyId: req.user!.societyId, role: Role.RESIDENT } });
+    if (!person) return res.status(404).json({ error: "Resident not found" });
+    const duplicate = await prisma.user.findFirst({ where: { id: { not: person.id }, societyId: req.user!.societyId, role: Role.RESIDENT, phone } });
+    if (duplicate) return res.status(409).json({ error: "That phone number is already linked to another resident in this society" });
+    res.json(await prisma.user.update({ where: { id: person.id }, data: { phone }, select: { id: true, name: true, phone: true } }));
   } catch (e) { next(e); }
 });
 
@@ -255,7 +315,7 @@ apiRouter.patch("/admin/issues/:id", allowRoles(...admin), async (req, res, next
 apiRouter.get("/authority/tickets", allowRoles(Role.AUTHORITY), async (req, res, next) => {
   try {
     const tickets = await prisma.ticket.findMany({ where: { societyId: req.user!.societyId, assignments: { some: { authorityId: req.user!.id, endedAt: null } } }, include: ticketInclude, orderBy: { updatedAt: "desc" } });
-    res.json(tickets);
+    res.json(tickets.map((ticket) => visibleTicket(ticket, req.user!.role)));
   } catch (e) { next(e); }
 });
 
@@ -267,8 +327,10 @@ apiRouter.post("/authority/tickets/:id/updates", allowRoles(Role.AUTHORITY), asy
     await prisma.$transaction(async (tx) => {
       await tx.ticketUpdate.create({ data: { ticketId: ticket.id, actorId: req.user!.id, status, comment } });
       if (status) await tx.ticket.update({ where: { id: ticket.id }, data: { status } });
+      await tx.appNotification.create({ data: { societyId: req.user!.societyId, userId: ticket.residentId, ticketId: ticket.id, type: "STATUS_UPDATE", title: "Complaint progress updated", body: "Your complaint received a new maintenance update.", link: `/tickets/${ticket.id}` } });
     });
-    res.json(await prisma.ticket.findUnique({ where: { id: ticket.id }, include: ticketInclude }));
+    const updated = await prisma.ticket.findUnique({ where: { id: ticket.id }, include: ticketInclude });
+    res.json(updated ? visibleTicket(updated, req.user!.role) : null);
   } catch (e) { next(e); }
 });
 

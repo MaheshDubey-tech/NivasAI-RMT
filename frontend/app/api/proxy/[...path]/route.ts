@@ -1,13 +1,11 @@
-import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
 
 async function proxy(request: NextRequest) {
-  const token = (await cookies()).get("nivas_session")?.value;
-  if (!token) return NextResponse.json({ error: "Authentication required" }, { status: 401 });
   const segments = request.nextUrl.pathname.replace(/^\/api\/proxy\//, "");
   const target = `${process.env.API_URL ?? "http://localhost:4000"}/api/${segments}${request.nextUrl.search}`;
   const headers = new Headers();
-  headers.set("Authorization", `Bearer ${token}`);
+  const role = request.headers.get("x-demo-role");
+  if (role && ["RESIDENT", "ADMIN", "AUTHORITY"].includes(role)) headers.set("x-demo-role", role);
   const contentType = request.headers.get("content-type");
   if (contentType) headers.set("content-type", contentType);
   const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();

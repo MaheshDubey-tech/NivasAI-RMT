@@ -45,7 +45,7 @@ All society-owned records carry a `societyId` scope from the beginning, but Phas
 
 - `Society` has many `Building`, `Department`, `User`, `IssueCategory`, `IssueKnowledgeBase` and `Ticket` records.
 - `Building` has floors; `Floor` has flats; resident users have a flat association. Authorities may have a department association.
-- `User` has a server-validated role: `RESIDENT`, `ADMIN` or `AUTHORITY`. Store a password hash, never a password.
+- `User` has a server-validated role: `RESIDENT`, `ADMIN` or `AUTHORITY`. The current demonstration build uses seeded identities selected by role and stores no passwords.
 - `IssueCategory` has many knowledge-base issues. Seed exactly 50 active initial issues plus category metadata; custom complaints do not require a predefined issue.
 - `Ticket` references its society, resident, flat, category and optional predefined issue. It stores description, priority, status and a transactionally generated unique `NIV-YYYY-0001` ticket number.
 - `TicketAssignment` records manual assignment to an authority and department.
@@ -89,7 +89,7 @@ Provide a provider-independent service interface and a replaceable adapter confi
 1. **Approve this plan.** No feature implementation before approval.
 2. **Workspace foundations:** initialize Next.js frontend with App Router, TypeScript and Tailwind; verify and minimally extend the existing Express backend; document local run configuration. No replacement of existing backend files without need.
 3. **Database and demo data:** Prisma schema, migrations, Nivas Residency hierarchy, roles, departments, sample accounts, exactly 50 issues and at least 15 varied sample tickets.
-4. **Authentication and permissions:** registration/login, secure password hashing, browser session topology, server-enforced role/ownership/society checks and auth flows.
+4. **Role permissions:** demo role selection, server-side actor mapping, and server-enforced role/ownership/society checks. Add a production identity provider before using this with real residents.
 5. **Shared web system:** responsive shell, theme, accessible reusable components and role-aware route protection.
 6. **Resident workflow:** structure selection, complaint creation, attachments, AI review integration, ticket list/details/history and profile.
 7. **AI analysis:** provider abstraction, schema validation, configured provider integration and clearly labelled fallback mode; submission remains available if AI fails.
@@ -101,7 +101,7 @@ After each milestone, report delivered files/modules, validation performed, know
 
 ## Environment and external dependencies
 
-Expected configuration includes `DATABASE_URL`, a strong `JWT_SECRET` or session secret, `PORT`, `FRONTEND_URL`/allowed origins, and—only when configured—AI provider credentials. Development attachment storage needs a documented local strategy; production object storage is not selected. Do not commit `.env` files or production secrets. PostgreSQL and AI credentials are not currently supplied.
+Expected configuration includes `DATABASE_URL`, `PORT`, `FRONTEND_URL`/allowed origins, and—only when configured—AI provider credentials. Development attachment storage needs a documented local strategy; production object storage is not selected. Do not commit `.env` files or production secrets. PostgreSQL and AI credentials are not currently supplied.
 
 ## Assumptions and decisions
 

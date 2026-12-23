@@ -1,5 +1,4 @@
 import { ConversationLanguage, Priority, Prisma, Role, TicketStatus, type PrismaClient } from "@prisma/client";
-import OpenAI from "openai";
 import { z } from "zod";
 import type { SessionUser } from "../middleware/auth";
 import { prisma } from "../lib/prisma";
@@ -51,14 +50,14 @@ const definitions: ToolDefinition[] = [
   {
     name: "get_my_complaints", description: "Retrieve the authenticated resident's recent complaints and real status values.", roles: roleGroup.resident,
     parameters: object({}, []), input: empty,
-    execute: async (actor, _input, db) => db.ticket.findMany({ where: { societyId: actor.societyId, residentId: actor.id }, select: { ticketNumber: true, summary: true, customIssue: true, status: true, priority: true, updatedAt: true, category: { select: { name: true } }, issue: { select: { name: true } } }, orderBy: { updatedAt: "desc" }, take: 20 }),
+    execute: async (actor, _input, db) => db.ticket.findMany({ where: { societyId: actor.societyId, residentId: actor.id }, select: { summary: true, customIssue: true, status: true, updatedAt: true, category: { select: { name: true } }, issue: { select: { name: true } } }, orderBy: { updatedAt: "desc" }, take: 20 }),
   },
   {
-    name: "get_ticket_timeline", description: "Retrieve status and progress history for a ticket owned by the authenticated resident.", roles: roleGroup.resident,
-    parameters: object({ ticketNumber: str }, ["ticketNumber"]), input: z.object({ ticketNumber: text(32) }),
+    name: "get_ticket_timeline", description: "Retrieve status and progress history for one of the authenticated resident's complaints by a short description of the issue, without asking for or revealing a ticket number.", roles: roleGroup.resident,
+    parameters: object({ complaint: str }, ["complaint"]), input: z.object({ complaint: text(120) }),
     execute: async (actor, input, db) => {
-      const ticket = await db.ticket.findFirst({ where: { ticketNumber: input.ticketNumber, societyId: actor.societyId, residentId: actor.id }, include: { updates: { orderBy: { createdAt: "asc" }, select: { status: true, comment: true, createdAt: true, actor: { select: { name: true, role: true } } } } } });
-      return ticket ? { ticketNumber: ticket.ticketNumber, status: ticket.status, updates: ticket.updates } : { found: false };
+      const ticket = await db.ticket.findFirst({ where: { societyId: actor.societyId, residentId: actor.id, description: { contains: input.complaint, mode: "insensitive" } }, orderBy: { updatedAt: "desc" }, include: { updates: { orderBy: { createdAt: "asc" }, select: { status: true, comment: true, createdAt: true, actor: { select: { name: true, role: true } } } } } });
+      return ticket ? { status: ticket.status, updates: ticket.updates } : { found: false };
     },
   },
   {
@@ -130,7 +129,7 @@ const definitions: ToolDefinition[] = [
   {
     name: "authority_get_assigned_tasks", description: "Retrieve active tasks assigned to the authenticated authority.", roles: roleGroup.authority,
     parameters: object({}, []), input: empty,
-    execute: async (actor, _input, db) => db.ticket.findMany({ where: { societyId: actor.societyId, assignments: { some: { authorityId: actor.id, endedAt: null } }, status: { not: TicketStatus.RESOLVED } }, select: { ticketNumber: true, status: true, priority: true, summary: true, description: true, category: { select: { name: true } }, flat: { select: { number: true, floor: { select: { building: { select: { name: true } } } } } }, updatedAt: true }, orderBy: [{ priority: "desc" }, { updatedAt: "desc" }], take: 30 }),
+    execute: async (actor, _input, db) => db.ticket.findMany({ where: { societyId: actor.societyId, assignments: { some: { authorityId: actor.id, endedAt: null } }, status: { not: TicketStatus.RESOLVED } }, select: { status: true, summary: true, description: true, category: { select: { name: true } }, flat: { select: { number: true, floor: { select: { building: { select: { name: true } } } } } }, updatedAt: true }, orderBy: [{ priority: "desc" }, { updatedAt: "desc" }], take: 30 }),
   },
   {
     name: "authority_get_task_details", description: "Retrieve details and history for a task currently assigned to the authenticated authority.", roles: roleGroup.authority,
@@ -138,7 +137,7 @@ const definitions: ToolDefinition[] = [
     execute: async (actor, input, db) => db.ticket.findFirst({
       where: { ticketNumber: input.ticketNumber, societyId: actor.societyId, assignments: { some: { authorityId: actor.id, endedAt: null } } },
       select: {
-        ticketNumber: true, status: true, priority: true, description: true, summary: true,
+        status: true, description: true, summary: true,
         category: { select: { name: true } }, resident: { select: { name: true } },
         flat: { select: { number: true, floor: { select: { number: true, building: { select: { name: true } } } } } },
         updates: { orderBy: { createdAt: "asc" }, select: { status: true, comment: true, createdAt: true } },
@@ -162,12 +161,13 @@ export function isConfirmationTool(name: string): boolean {
   return registry.get(name)?.requiresConfirmation === true;
 }
 
-export function openAIToolsForRole(role: Role): OpenAI.Responses.Tool[] {
+export type SarvamTool = { type: "function"; function: { name: string; description: string; parameters: Record<string, unknown>; strict: true } };
+
+export function sarvamToolsForRole(role: Role): SarvamTool[] {
   const allowed = new Set(toolsForRole(role));
   return definitions.filter((definition) => allowed.has(definition.name)).map((definition) => ({
-    type: "function", name: definition.name, description: definition.description,
-    parameters: definition.parameters, strict: true,
-  })) as unknown as OpenAI.Responses.Tool[];
+    type: "function" as const, function: { name: definition.name, description: definition.description, parameters: definition.parameters, strict: true },
+  }));
 }
 
 function jsonSafe(value: unknown): Prisma.InputJsonValue {
@@ -250,7 +250,7 @@ async function createConfirmedComplaint(actor: SessionUser, input: any, tx: Pris
     description: input.description, summary: input.summary, priority: input.priority, departmentId: input.departmentId,
     status: TicketStatus.SUBMITTED, updates: { create: { actorId: actor.id, status: TicketStatus.SUBMITTED, comment: "Complaint submitted through Nivas AI assistant" } },
   } });
-  await tx.aIAnalysis.create({ data: { ticketId: ticket.id, input: input.description, category: category.name, issueName: issue?.name ?? input.customIssue ?? null, priority: input.priority, department: department.name, summary: input.summary, safetyConcern: input.safetyConcern, confidence: input.confidence, provider: "openai-responses", isFallback: false, language } });
+  await tx.aIAnalysis.create({ data: { ticketId: ticket.id, input: input.description, category: category.name, issueName: issue?.name ?? input.customIssue ?? null, priority: input.priority, department: department.name, summary: input.summary, safetyConcern: input.safetyConcern, confidence: input.confidence, provider: "sarvam-chat", isFallback: false, language } });
   return { ticketId: ticket.id, ticketNumber: ticket.ticketNumber, status: ticket.status, confirmed: true };
 }
 

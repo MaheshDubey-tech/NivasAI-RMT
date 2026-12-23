@@ -1,15 +1,15 @@
 import { Router } from "express";
+import multer from "multer";
 import { ConversationLanguage, ConversationMessageRole, Role, VoiceSessionStatus } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../lib/prisma";
-import { requireAuth } from "../middleware/auth";
-import { createAssistantReply, conversationPayload } from "../ai/assistant";
-import { getOpenAIClient, currentRealtimeModel } from "../ai/client";
-import { assistantInstructions } from "../ai/prompts";
-import { confirmPreparedAction } from "../ai/tools";
+import { requireDemoRole } from "../middleware/auth";
+import { createAssistantReply, conversationPayload, hideAdminOnlyFields } from "../ai/assistant";
+import { getSarvamApiKey, currentTextModel } from "../ai/client";
+import { confirmPreparedAction, executeReadTool, prepareConfirmedTool } from "../ai/tools";
 
 export const assistantRouter = Router();
-assistantRouter.use(requireAuth);
+assistantRouter.use(requireDemoRole);
 
 const rateBuckets = new Map<string, { count: number; expiresAt: number }>();
 assistantRouter.use((req, res, next) => {
@@ -24,6 +24,11 @@ assistantRouter.use((req, res, next) => {
 
 const languageSchema = z.nativeEnum(ConversationLanguage);
 const requireConversation = async (id: string, actor: Express.Request["user"]) => prisma.conversation.findFirst({ where: { id, societyId: actor!.societyId, userId: actor!.id } });
+const voiceUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: 1 } });
+
+assistantRouter.get("/status", (_req, res) => {
+  res.json({ configured: Boolean(process.env.SARVAM_API_KEY?.trim()), provider: "Sarvam", textModel: currentTextModel() });
+});
 
 assistantRouter.get("/conversations", async (req, res, next) => {
   try {
@@ -65,7 +70,12 @@ assistantRouter.post("/conversations/:id/messages", async (req, res, next) => {
     const input = z.object({ content: z.string().trim().min(1).max(6000), clientMessageId: z.string().max(100).optional() }).parse(req.body);
     if (input.clientMessageId) {
       const duplicate = await prisma.conversationMessage.findFirst({ where: { conversationId: conversation.id, clientMessageId: input.clientMessageId } });
-      if (duplicate) return res.status(200).json({ message: duplicate, pendingActions: [], duplicate: true });
+      if (duplicate) {
+        const reply = await prisma.conversationMessage.findFirst({ where: { conversationId: conversation.id, role: ConversationMessageRole.ASSISTANT, toolCallId: null, createdAt: { gt: duplicate.createdAt } }, orderBy: { createdAt: "desc" } });
+        if (reply) return res.json({ message: reply, pendingActions: (await conversationPayload(req.user!, conversation.id))?.pendingActions ?? [], duplicate: true });
+        const result = await createAssistantReply(req.user!, conversation, duplicate.id);
+        return res.json({ ...result, duplicate: true });
+      }
     }
     const userMessage = await prisma.conversationMessage.create({ data: { conversationId: conversation.id, role: ConversationMessageRole.USER, content: input.content, language: conversation.language, clientMessageId: input.clientMessageId } });
     if (!conversation.title) await prisma.conversation.update({ where: { id: conversation.id }, data: { title: input.content.slice(0, 72) } });
@@ -74,13 +84,50 @@ assistantRouter.post("/conversations/:id/messages", async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+assistantRouter.post("/conversations/:id/messages/stream", async (req, res, next) => {
+  try {
+    const conversation = await requireConversation(req.params.id, req.user);
+    if (!conversation) return res.status(404).json({ error: "Conversation not found" });
+    const input = z.object({ content: z.string().trim().min(1).max(6000), clientMessageId: z.string().max(100).optional() }).parse(req.body);
+    let existingUserMessage = null;
+    if (input.clientMessageId) {
+      const duplicate = await prisma.conversationMessage.findFirst({ where: { conversationId: conversation.id, clientMessageId: input.clientMessageId } });
+      if (duplicate) {
+        const reply = await prisma.conversationMessage.findFirst({ where: { conversationId: conversation.id, role: ConversationMessageRole.ASSISTANT, toolCallId: null, createdAt: { gt: duplicate.createdAt } }, orderBy: { createdAt: "desc" } });
+        if (reply) {
+          res.setHeader("Content-Type", "text/event-stream; charset=utf-8"); res.setHeader("Cache-Control", "no-cache, no-transform"); res.setHeader("Connection", "keep-alive"); res.flushHeaders();
+          res.write(`event: result\ndata: ${JSON.stringify({ message: reply, pendingActions: (await conversationPayload(req.user!, conversation.id))?.pendingActions ?? [], duplicate: true })}\n\n`); res.end(); return;
+        }
+        existingUserMessage = duplicate;
+      }
+    }
+    const userMessage = existingUserMessage ?? await prisma.conversationMessage.create({ data: { conversationId: conversation.id, role: ConversationMessageRole.USER, content: input.content, language: conversation.language, clientMessageId: input.clientMessageId } });
+    if (!conversation.title) await prisma.conversation.update({ where: { id: conversation.id }, data: { title: input.content.slice(0, 72) } });
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders();
+    const writeEvent = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    try {
+      const result = await createAssistantReply(req.user!, conversation, userMessage.id, (delta) => writeEvent("delta", delta));
+      writeEvent("result", result);
+      res.end();
+    } catch (error) {
+      writeEvent("error", { error: error instanceof Error ? error.message : "AI request failed", code: error && typeof error === "object" && "code" in error ? error.code : undefined });
+      res.end();
+    }
+  } catch (error) { next(error); }
+});
+
 assistantRouter.post("/actions/:id/confirm", async (req, res, next) => {
   try {
     const action = await prisma.aIActionLog.findFirst({ where: { id: req.params.id, actorId: req.user!.id, societyId: req.user!.societyId }, include: { conversation: true } });
     if (!action || !action.conversation || action.conversation.userId !== req.user!.id) return res.status(404).json({ error: "Action not found" });
     const result = await confirmPreparedAction(req.user!, action.id);
-    const message = action.status === "SUCCEEDED" ? null : await prisma.conversationMessage.create({ data: { conversationId: action.conversationId!, role: ConversationMessageRole.ASSISTANT, language: action.conversation.language, content: `Confirmed and completed: ${action.toolName.replaceAll("_", " ")}. ${JSON.stringify(result)}` } });
-    res.json({ result, message, conversation: await conversationPayload(req.user!, action.conversationId!) });
+    const visibleResult = hideAdminOnlyFields(result, req.user!.role);
+    const message = action.status === "SUCCEEDED" ? null : await prisma.conversationMessage.create({ data: { conversationId: action.conversationId!, role: ConversationMessageRole.ASSISTANT, language: action.conversation.language, content: `Confirmed and completed: ${action.toolName.replaceAll("_", " ")}. ${JSON.stringify(visibleResult)}` } });
+    res.json({ result: visibleResult, message, conversation: await conversationPayload(req.user!, action.conversationId!) });
   } catch (error) { next(error); }
 });
 
@@ -101,21 +148,58 @@ assistantRouter.patch("/notifications/:id/read", async (req, res, next) => {
 
 assistantRouter.post("/conversations/:id/voice-sessions", async (req, res, next) => {
   try {
-    if (!getOpenAIClient() || !process.env.OPENAI_API_KEY) return res.status(503).json({ error: "Voice AI is not configured. Add OPENAI_API_KEY to the backend environment." });
+    if (!getSarvamApiKey()) return res.status(503).json({ error: "Sarvam voice is not configured. Add SARVAM_API_KEY to backend/.env." });
     const conversation = await requireConversation(req.params.id, req.user);
     if (!conversation) return res.status(404).json({ error: "Conversation not found" });
-    const model = currentRealtimeModel();
+    const model = currentTextModel();
     const session = await prisma.voiceSession.create({ data: { societyId: req.user!.societyId, userId: req.user!.id, conversationId: conversation.id, model, language: conversation.language } });
-    const response = await fetch("https://api.openai.com/v1/realtime/client_secrets", {
-      method: "POST", headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ session: { type: "realtime", model, instructions: `${assistantInstructions(req.user!.role, conversation.language)}\n\nVOICE SESSION LIMITS: This voice connection has no database tools. Do not claim you looked up any current complaint, building record, authority or task. Do not claim to submit, assign, update or confirm an action. Provide conversational help only, and direct the user to text chat for live records and confirmation-gated actions.`, audio: { input: { transcription: { model: "gpt-4o-mini-transcribe" } }, output: { voice: process.env.OPENAI_VOICE ?? "marin" } } } }),
-    });
-    const payload = await response.json() as { value?: string; expires_at?: number; error?: { message?: string } };
-    if (!response.ok || !payload.value) {
-      await prisma.voiceSession.update({ where: { id: session.id }, data: { status: VoiceSessionStatus.ERROR, endedAt: new Date() } });
-      return res.status(502).json({ error: payload.error?.message ?? "Could not initialize live voice." });
+    res.status(201).json({ voiceSessionId: session.id, model, provider: "Sarvam" });
+  } catch (error) { next(error); }
+});
+
+assistantRouter.post("/voice-sessions/:id/turn", voiceUpload.single("audio"), async (req, res, next) => {
+  try {
+    const session = await prisma.voiceSession.findFirst({ where: { id: req.params.id, userId: req.user!.id, societyId: req.user!.societyId, status: { in: [VoiceSessionStatus.CREATED, VoiceSessionStatus.CONNECTED] } }, include: { conversation: true } });
+    if (!session?.conversation) return res.status(404).json({ error: "Active voice session not found" });
+    const file = req.file;
+    if (!file?.buffer.length) return res.status(400).json({ error: "Record a short voice message first." });
+    const apiKey = process.env.SARVAM_API_KEY?.trim();
+    if (!apiKey) return res.status(503).json({ error: "Sarvam voice is not configured. Add SARVAM_API_KEY to backend/.env." });
+    const audioForm = new FormData();
+    const audioBytes = new Uint8Array(file.buffer.byteLength); audioBytes.set(file.buffer);
+    audioForm.append("file", new Blob([audioBytes.buffer], { type: file.mimetype || "audio/webm" }), file.originalname || "voice.webm");
+    audioForm.append("model", process.env.SARVAM_STT_MODEL?.trim() || "saaras:v4");
+    audioForm.append("mode", "transcribe");
+    const stt = await fetch("https://api.sarvam.ai/speech-to-text", { method: "POST", headers: { "api-subscription-key": apiKey }, body: audioForm });
+    const sttPayload = await stt.json() as { transcript?: string; error?: { message?: string }; detail?: string };
+    if (!stt.ok || !sttPayload.transcript?.trim()) return res.status(502).json({ error: sttPayload.error?.message ?? sttPayload.detail ?? "Sarvam could not transcribe that recording." });
+    const transcript = sttPayload.transcript.trim();
+    const userMessage = await prisma.conversationMessage.create({ data: { conversationId: session.conversationId!, role: ConversationMessageRole.USER, content: transcript, language: session.language, metadata: { source: "sarvam_voice", detectedLanguage: (sttPayload as { language_code?: string }).language_code } } });
+    const result = await createAssistantReply(req.user!, session.conversation, userMessage.id);
+    const detectedLanguage = (sttPayload as { language_code?: string }).language_code;
+    const languageCode = session.language === "HINDI" || detectedLanguage?.startsWith("hi") ? "hi-IN" : "en-IN";
+    const speaker = languageCode === "hi-IN" ? process.env.SARVAM_TTS_HI_SPEAKER?.trim() || "simran_hi_customer" : process.env.SARVAM_TTS_SPEAKER?.trim() || "simran_en_customer";
+    const tts = await fetch("https://api.sarvam.ai/text-to-speech", { method: "POST", headers: { "api-subscription-key": apiKey, "Content-Type": "application/json" }, body: JSON.stringify({ text: result.message.content.slice(0, 2500), model: process.env.SARVAM_TTS_MODEL?.trim() || "bulbul:v4-flash", language_code: languageCode, speaker, output_audio_codec: "mp3" }) });
+    const ttsPayload = await tts.json() as { audios?: string[]; error?: { message?: string } };
+    await prisma.voiceSession.update({ where: { id: session.id }, data: { status: VoiceSessionStatus.ENDED, startedAt: session.startedAt ?? new Date(), endedAt: new Date() } });
+    res.json({ transcript, message: result.message, pendingActions: result.pendingActions, audio: tts.ok ? ttsPayload.audios?.[0] ?? null : null, audioMimeType: "audio/mpeg" });
+  } catch (error) { next(error); }
+});
+
+assistantRouter.post("/voice-sessions/:id/tools", async (req, res, next) => {
+  try {
+    const input = z.object({ name: z.string().min(1).max(100), arguments: z.string().max(12000), callId: z.string().min(1).max(160) }).parse(req.body);
+    const session = await prisma.voiceSession.findFirst({ where: { id: req.params.id, userId: req.user!.id, societyId: req.user!.societyId, status: { in: [VoiceSessionStatus.CREATED, VoiceSessionStatus.CONNECTED] }, conversation: { userId: req.user!.id } } });
+    if (!session?.conversationId) return res.status(404).json({ error: "Active voice session not found" });
+    try {
+      if (input.name === "admin_assign_authority" || input.name === "admin_update_ticket" || input.name === "submit_complaint" || input.name === "authority_submit_progress_update") {
+        const prepared = await prepareConfirmedTool(req.user!, input.name, input.arguments, input.callId, session.conversationId);
+        return res.json({ result: prepared, pendingAction: prepared.pendingAction ? { id: prepared.pendingAction, toolName: prepared.toolName, status: prepared.status, arguments: prepared.arguments, preview: prepared.preview } : null });
+      }
+      return res.json({ result: await executeReadTool(req.user!, input.name, input.arguments, input.callId) });
+    } catch (error) {
+      return res.status(200).json({ result: { error: error instanceof Error ? error.message : "Tool execution failed" } });
     }
-    res.status(201).json({ voiceSessionId: session.id, clientSecret: payload.value, expiresAt: payload.expires_at, model });
   } catch (error) { next(error); }
 });
 
@@ -127,8 +211,8 @@ assistantRouter.patch("/voice-sessions/:id", async (req, res, next) => {
     const updated = await prisma.voiceSession.update({ where: { id: session.id }, data: { status, startedAt: status === "CONNECTED" ? new Date() : undefined, endedAt: status === "ENDED" || status === "ERROR" ? new Date() : undefined } });
     if (session.conversationId && status === "ENDED" && transcript) {
       const language = session.language;
-      if (transcript.user?.trim()) await prisma.conversationMessage.create({ data: { conversationId: session.conversationId, role: ConversationMessageRole.USER, content: transcript.user.trim(), language, metadata: { source: "realtime_voice" } } });
-      if (transcript.assistant?.trim()) await prisma.conversationMessage.create({ data: { conversationId: session.conversationId, role: ConversationMessageRole.ASSISTANT, content: transcript.assistant.trim(), language, metadata: { source: "realtime_voice" } } });
+      if (transcript.user?.trim()) await prisma.conversationMessage.create({ data: { conversationId: session.conversationId, role: ConversationMessageRole.USER, content: transcript.user.trim(), language, metadata: { source: "sarvam_voice" } } });
+      if (transcript.assistant?.trim()) await prisma.conversationMessage.create({ data: { conversationId: session.conversationId, role: ConversationMessageRole.ASSISTANT, content: transcript.assistant.trim(), language, metadata: { source: "sarvam_voice" } } });
     }
     res.json(updated);
   } catch (error) { next(error); }

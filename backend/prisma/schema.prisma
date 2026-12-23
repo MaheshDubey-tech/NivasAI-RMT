@@ -129,7 +129,6 @@ model User {
   name              String
   email             String
   phone             String?
-  passwordHash      String
   role              Role
   societyId         String
   society           Society              @relation(fields: [societyId], references: [id], onDelete: Cascade)
@@ -194,6 +193,7 @@ model TicketCounter {
 model Ticket {
   id            String              @id @default(cuid())
   ticketNumber  String              @unique
+  submissionKey String?             @unique
   societyId     String
   society       Society             @relation(fields: [societyId], references: [id], onDelete: Cascade)
   residentId    String
@@ -356,7 +356,7 @@ model VoiceSession {
   user              User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   conversationId    String?
   conversation      Conversation?        @relation(fields: [conversationId], references: [id], onDelete: SetNull)
-  provider          String               @default("openai")
+  provider          String               @default("sarvam")
   providerSessionId String?
   model             String
   language          ConversationLanguage @default(ENGLISH)

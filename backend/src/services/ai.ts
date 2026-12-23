@@ -1,6 +1,6 @@
 import { Priority } from "@prisma/client";
 import { z } from "zod";
-import { getOpenAIClient, currentTextModel } from "../ai/client";
+import { sarvamChatRequest, currentTextModel } from "../ai/client";
 
 const analysisSchema = z.object({
   category: z.string().min(1).max(80),
@@ -48,17 +48,28 @@ function normalizeToCatalog(value: z.infer<typeof analysisSchema>, catalog: Issu
 }
 
 function fallback(description: string, catalog: IssueCatalogItem[]): Analysis {
-  const lower = description.toLowerCase();
-  const match = catalog.find((item) => item.name.toLowerCase().split(/\s+/).some((word) => word.length > 3 && lower.includes(word)))
-    ?? catalog.find((item) => item.category.toLowerCase().split(/\s+/).some((word) => word.length > 3 && lower.includes(word)));
+  const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const lower = normalize(description);
+  const terms = (value: string) => normalize(value).split(/\s+/).filter((word) => word.length > 3 && !["with", "from", "near", "that", "this", "there"].includes(word));
+  const match = catalog.map((item) => {
+    const name = normalize(item.name);
+    const words = terms(item.name);
+    const exactPhrase = name.length > 4 && lower.includes(name) ? 100 : 0;
+    const matchedWords = words.filter((word) => lower.includes(word)).length;
+    const score = exactPhrase || (words.length > 0 && matchedWords === words.length ? 60 + words.length : matchedWords >= 2 ? 20 + matchedWords : 0);
+    return { item, score };
+  }).sort((a, b) => b.score - a.score)[0];
+  const categoryMatch = catalog.map((item) => ({ item, score: terms(item.category).filter((word) => lower.includes(word)).length }))
+    .sort((a, b) => b.score - a.score)[0];
+  const selected = match?.score ? match.item : categoryMatch?.score ? categoryMatch.item : undefined;
   const safetyConcern = /(trapped|exposed wire|sparking|fire|smoke|collapse|violence|gas leak)/i.test(description);
   const data = analysisSchema.parse({
-    category: match?.category ?? "Community", issueName: match?.name ?? null,
+    category: selected?.category ?? "Community", issueName: match?.score ? selected?.name ?? null : null,
     priority: safetyConcern ? Priority.URGENT : Priority.MEDIUM,
-    department: match?.department ?? "Community Management",
+    department: selected?.department ?? "Community Management",
     summary: description.trim().slice(0, 150), safetyConcern,
     explanation: "Keyword-based demo suggestion. Review and edit it before submitting.",
-    confidence: match ? 0.3 : 0.1,
+    confidence: selected ? (match?.score ? 0.45 : 0.25) : 0.1,
     missingInformation: [], followUpQuestions: [], relatedTicketIds: [],
     recommendedNextAction: "Review the suggestion, then submit or edit the complaint manually.",
   });
@@ -66,21 +77,33 @@ function fallback(description: string, catalog: IssueCatalogItem[]): Analysis {
 }
 
 export async function analyzeComplaint(description: string, catalog: IssueCatalogItem[]): Promise<Analysis> {
-  const client = getOpenAIClient();
-  if (!client) return fallback(description, catalog);
   try {
-    const response = await client.responses.create({
+    const response = await sarvamChatRequest({
       model: currentTextModel(),
-      instructions: "Analyze the residential complaint using the supplied catalog. Return one catalog category and, when supported, one issue from that category. Recommend priority, department, summary, safety concern, confidence from 0 to 1, missing information, concise follow-up questions, related complaint references only from supplied records, and next action. Never claim an action was completed. Use URGENT only for immediate safety risk. Return only schema-conforming data.",
-      input: `CATALOG AND APPROVED RELATED RECORDS:\n${JSON.stringify(catalog)}\n\nRESIDENT COMPLAINT:\n${description}`,
-      text: { format: { type: "json_schema", name: "nivas_complaint_analysis", strict: true, schema } },
-      store: false,
+      messages: [
+        { role: "system", content: "Analyze the residential complaint using the supplied catalog. Return one catalog category and, when supported, one issue from that category. Recommend priority, department, summary, safety concern, confidence from 0 to 1, missing information, concise follow-up questions, related complaint references only from supplied records, and next action. Never claim an action was completed. Use URGENT only when the resident explicitly describes immediate danger, such as a person trapped, fire, smoke, sparking or exposed live wires, gas leak, collapse, violence, or serious injury. Do not infer immediate danger from ordinary water leaks, discomfort, or possible future damage; use HIGH at most when a prompt response is appropriate." },
+        { role: "user", content: `CATALOG AND APPROVED RELATED RECORDS:\n${JSON.stringify(catalog)}\n\nRESIDENT COMPLAINT:\n${description}` },
+      ],
+      response_format: { type: "json_schema", json_schema: { name: "nivas_complaint_analysis", strict: true, schema } },
+      max_tokens: 1400,
     });
-    if (!response.output_text) throw new Error("The AI response did not contain structured text");
-    const parsed = analysisSchema.parse(JSON.parse(response.output_text));
-    return { ...normalizeToCatalog(parsed, catalog), provider: currentTextModel(), isFallback: false };
+    if (!response.ok) throw new Error(`Sarvam request failed (${response.status})`);
+    const completion = await response.json() as { choices?: { message?: { content?: string | null } }[] };
+    const content = completion.choices?.[0]?.message?.content;
+    if (!content) throw new Error("The AI response did not contain structured text");
+    const parsed = analysisSchema.parse(JSON.parse(content));
+    const explicitImmediateDanger = /(trapped|fire|smoke|sparking|exposed (?:live )?wire|live wire|electric shock|gas leak|collapse|violence|serious injury|unconscious|person injured)/i.test(description);
+    const safetyChecked = {
+      ...parsed,
+      safetyConcern: explicitImmediateDanger,
+      priority: parsed.priority === Priority.URGENT && !explicitImmediateDanger ? Priority.HIGH : parsed.priority,
+      explanation: parsed.safetyConcern && !explicitImmediateDanger
+        ? "Sarvam suggested extra urgency, but the description did not state immediate danger. Review the priority and contact emergency services if anyone is at risk."
+        : parsed.explanation,
+    };
+    return { ...normalizeToCatalog(safetyChecked, catalog), provider: currentTextModel(), isFallback: false };
   } catch (error) {
-    console.warn("OpenAI complaint analysis failed; using labelled fallback", error instanceof Error ? error.message : "unknown error");
+    console.warn("Sarvam complaint analysis failed; using labelled fallback", error instanceof Error ? error.message : "unknown error");
     return fallback(description, catalog);
   }
 }

@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+!.env.*.example
+node_modules/
+.next/
+dist/
+uploads/
+*.tsbuildinfo
+.DS_Store

@@ -1,23 +1,24 @@
 import type { NextFunction, Request, Response } from "express";
-import jwt from "jsonwebtoken";
 import { Role } from "@prisma/client";
+import { prisma } from "../lib/prisma";
 
 export type SessionUser = { id: string; role: Role; societyId: string };
 declare global { namespace Express { interface Request { user?: SessionUser } } }
 
-export function requireAuth(request: Request, response: Response, next: NextFunction) {
-  const token = request.headers.authorization?.replace(/^Bearer\s+/i, "");
-  if (!token || !process.env.JWT_SECRET) return response.status(401).json({ error: "Authentication required" });
+/** Public demo role selection; this is intentionally not a production identity system. */
+export async function requireDemoRole(request: Request, response: Response, next: NextFunction) {
+  const role = request.header("x-demo-role") as Role | undefined;
+  if (!role || !Object.values(Role).includes(role)) return response.status(400).json({ error: "Choose a demo role to continue" });
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    if (typeof decoded !== "object" || !decoded || typeof decoded.id !== "string" || typeof decoded.societyId !== "string" || !Object.values(Role).includes(decoded.role as Role)) {
-      return response.status(401).json({ error: "Session is invalid or expired" });
-    }
-    request.user = { id: decoded.id, role: decoded.role as Role, societyId: decoded.societyId };
+    const demoEmail: Record<Role, string> = { [Role.RESIDENT]: "resident@nivas.demo", [Role.ADMIN]: "admin@nivas.demo", [Role.AUTHORITY]: "authority3@nivas.demo" };
+    const user = await prisma.user.findFirst({
+      where: { role, email: demoEmail[role], society: { slug: "nivas-residency" } },
+      select: { id: true, role: true, societyId: true },
+    });
+    if (!user) return response.status(503).json({ error: "Demo records are unavailable. Run the database seed first." });
+    request.user = user;
     next();
-  } catch {
-    return response.status(401).json({ error: "Session is invalid or expired" });
-  }
+  } catch (error) { next(error); }
 }
 
 export function allowRoles(...roles: Role[]) {

@@ -1,12 +1,11 @@
 import "dotenv/config";
-import bcrypt from "bcryptjs";
 import { PrismaClient, Priority, Role, TicketStatus } from "@prisma/client";
 
 const prisma = new PrismaClient();
 const categories: { name: string; department: string; issues: [string, string, Priority][] }[] = [
   { name: "Plumbing", department: "Plumbing", issues: [["Water leakage", "Water leaking from a pipe, fixture or ceiling.", Priority.HIGH], ["Blocked drainage", "Slow or blocked drains in a home or common area.", Priority.MEDIUM], ["Low water pressure", "Water pressure is below normal levels.", Priority.MEDIUM], ["Damaged pipes", "A broken or damaged water pipe.", Priority.HIGH], ["Overflowing water tank", "An overhead or underground tank is overflowing.", Priority.HIGH]] },
   { name: "Electrical", department: "Electrical", issues: [["Power outage", "Loss of power in a flat or shared area.", Priority.HIGH], ["Faulty wiring", "Electrical wiring is damaged or malfunctioning.", Priority.HIGH], ["Lift power failure", "Power interruption affecting a lift.", Priority.HIGH], ["Streetlight malfunction", "A common area or street light is not working.", Priority.LOW], ["Exposed electrical wires", "Live or exposed electrical wiring presents a safety hazard.", Priority.URGENT]] },
-  { name: "Lift & Elevator", department: "Lift Maintenance", issues: [["Lift malfunction", "A lift is out of service or operating incorrectly.", Priority.HIGH], ["Person trapped in lift", "Someone is trapped inside an elevator.", Priority.URGENT], ["Unusual noise", "An elevator is making an unusual sound.", Priority.MEDIUM], ["Door malfunction", "Elevator doors do not open or close properly.", Priority.HIGH], ["Delayed maintenance", "Scheduled lift maintenance has not taken place.", Priority.MEDIUM]] },
+  { name: "Lift and Elevator", department: "Lift Maintenance", issues: [["Lift malfunction", "A lift is out of service or operating incorrectly.", Priority.HIGH], ["Person trapped in lift", "Someone is trapped inside an elevator.", Priority.URGENT], ["Unusual noise", "An elevator is making an unusual sound.", Priority.MEDIUM], ["Door malfunction", "Elevator doors do not open or close properly.", Priority.HIGH], ["Delayed maintenance", "Scheduled lift maintenance has not taken place.", Priority.MEDIUM]] },
   { name: "Sanitation", department: "Housekeeping", issues: [["Garbage accumulation", "Waste is accumulating in a common area.", Priority.MEDIUM], ["Overflowing bins", "A waste bin is full and needs service.", Priority.MEDIUM], ["Pest infestation", "Pests are present in a flat or shared space.", Priority.HIGH], ["Dirty common areas", "A shared area needs cleaning.", Priority.LOW], ["Sewage smell", "An unpleasant sewage odour is present.", Priority.HIGH]] },
   { name: "Security", department: "Security", issues: [["CCTV malfunction", "A security camera is not functioning.", Priority.MEDIUM], ["Unauthorised entry", "An unapproved person entered the premises.", Priority.HIGH], ["Broken security gate", "A society access gate is damaged.", Priority.HIGH], ["Security guard absence", "A scheduled security post is unattended.", Priority.MEDIUM], ["Suspicious activity", "Potentially suspicious activity needs review.", Priority.HIGH]] },
   { name: "Structural", department: "Civil Maintenance", issues: [["Wall cracks", "Cracks have appeared in a wall.", Priority.MEDIUM], ["Ceiling leakage", "Water is leaking through a ceiling.", Priority.HIGH], ["Damaged staircase", "A staircase requires repair.", Priority.HIGH], ["Broken floor tiles", "A common area has broken or loose floor tiles.", Priority.MEDIUM], ["Damaged railings", "A safety railing is loose or damaged.", Priority.HIGH]] },
@@ -18,6 +17,15 @@ const categories: { name: string; department: string; issues: [string, string, P
 
 async function main() {
   const society = await prisma.society.upsert({ where: { slug: "nivas-residency" }, update: {}, create: { name: "Nivas Residency", slug: "nivas-residency" } });
+  const oldLiftCategory = await prisma.issueCategory.findFirst({ where: { societyId: society.id, name: "Lift & Elevator" } });
+  const exactLiftCategory = await prisma.issueCategory.findFirst({ where: { societyId: society.id, name: "Lift and Elevator" } });
+  if (oldLiftCategory && exactLiftCategory) {
+    await prisma.issueKnowledgeBase.updateMany({ where: { societyId: society.id, categoryId: oldLiftCategory.id }, data: { categoryId: exactLiftCategory.id } });
+    await prisma.ticket.updateMany({ where: { societyId: society.id, categoryId: oldLiftCategory.id }, data: { categoryId: exactLiftCategory.id } });
+    await prisma.issueCategory.delete({ where: { id: oldLiftCategory.id } });
+  } else if (oldLiftCategory) {
+    await prisma.issueCategory.update({ where: { id: oldLiftCategory.id }, data: { name: "Lift and Elevator" } });
+  }
   const departments = new Map<string, string>();
   for (const name of new Set(categories.map((c) => c.department).concat(["Community Management"]))) {
     const item = await prisma.department.upsert({ where: { societyId_name: { societyId: society.id, name } }, update: {}, create: { societyId: society.id, name } });
@@ -41,17 +49,18 @@ async function main() {
       }
     }
   }
-  const passwordHash = await bcrypt.hash("NivasDemo2026!", 10);
   const flats = await prisma.flat.findMany({ where: { floor: { building: { societyId: society.id } } }, include: { floor: { include: { building: true } } }, orderBy: [{ floor: { building: { name: "asc" } } }, { floor: { number: "asc" } }, { number: "asc" }] });
   const accounts = [
     { name: "Aarav Mehta", email: "resident@nivas.demo", role: Role.RESIDENT, flatId: flats[0].id },
     ...Array.from({ length: 11 }, (_, i) => ({ name: ["Diya Shah", "Kabir Rao", "Anaya Iyer", "Vivaan Patel", "Myra Joshi", "Arjun Nair", "Sara Khan", "Reyansh Das", "Ishita Sen", "Aditya Roy", "Kiara Menon"][i], email: `resident${i + 2}@nivas.demo`, role: Role.RESIDENT, flatId: flats[i + 1].id })),
+    { name: "Nivas Call Test Resident 1", email: "phone-test-8097074146@nivas.demo", phone: "8097074146", role: Role.RESIDENT, flatId: flats[12].id },
+    { name: "Nivas Call Test Resident 2", email: "phone-test-8668998536@nivas.demo", phone: "8668998536", role: Role.RESIDENT, flatId: flats[13].id },
     { name: "Nivas Admin", email: "admin@nivas.demo", role: Role.ADMIN, flatId: null },
     { name: "Ravi Kumar", email: "authority@nivas.demo", role: Role.AUTHORITY, flatId: null, departmentId: departments.get("Plumbing")! },
     { name: "Neha Verma", email: "authority2@nivas.demo", role: Role.AUTHORITY, flatId: null, departmentId: departments.get("Electrical")! },
     { name: "Imran Shaikh", email: "authority3@nivas.demo", role: Role.AUTHORITY, flatId: null, departmentId: departments.get("Housekeeping")! },
   ];
-  for (const account of accounts) await prisma.user.upsert({ where: { societyId_email: { societyId: society.id, email: account.email } }, update: { name: account.name, passwordHash, role: account.role, flatId: account.flatId, departmentId: "departmentId" in account ? account.departmentId : null }, create: { ...account, societyId: society.id, passwordHash } });
+  for (const account of accounts) await prisma.user.upsert({ where: { societyId_email: { societyId: society.id, email: account.email } }, update: { name: account.name, role: account.role, flatId: account.flatId, departmentId: "departmentId" in account ? account.departmentId : null, ...( "phone" in account ? { phone: account.phone } : {}) }, create: { ...account, societyId: society.id } });
   const residentUsers = await prisma.user.findMany({ where: { societyId: society.id, role: Role.RESIDENT }, orderBy: { email: "asc" } });
   const issueRows = await prisma.issueKnowledgeBase.findMany({ where: { societyId: society.id }, include: { category: true } });
   const samples: { issue: string; description: string; status: TicketStatus; priority: Priority }[] = [
