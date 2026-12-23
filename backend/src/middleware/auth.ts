@@ -1,21 +1,18 @@
 import type { NextFunction, Request, Response } from "express";
 import { Role } from "@prisma/client";
 import { prisma } from "../lib/prisma";
+import { readSession } from "../auth/credentials";
 
 export type SessionUser = { id: string; role: Role; societyId: string };
 declare global { namespace Express { interface Request { user?: SessionUser } } }
 
-/** Public demo role selection; this is intentionally not a production identity system. */
-export async function requireDemoRole(request: Request, response: Response, next: NextFunction) {
-  const role = request.header("x-demo-role") as Role | undefined;
-  if (!role || !Object.values(Role).includes(role)) return response.status(400).json({ error: "Choose a demo role to continue" });
+/** Resolve identity and role from a signed, HttpOnly session and the database. */
+export async function requireAuth(request: Request, response: Response, next: NextFunction) {
   try {
-    const demoEmail: Record<Role, string> = { [Role.RESIDENT]: "resident@nivas.demo", [Role.ADMIN]: "admin@nivas.demo", [Role.AUTHORITY]: "authority3@nivas.demo" };
-    const user = await prisma.user.findFirst({
-      where: { role, email: demoEmail[role], society: { slug: "nivas-residency" } },
-      select: { id: true, role: true, societyId: true },
-    });
-    if (!user) return response.status(503).json({ error: "Demo records are unavailable. Run the database seed first." });
+    const session = readSession(request.headers.cookie);
+    if (!session) return response.status(401).json({ error: "Please sign in to continue." });
+    const user = await prisma.user.findUnique({ where: { id: session.sub }, select: { id: true, role: true, societyId: true, authVersion: true } });
+    if (!user || user.authVersion !== session.ver || !Object.values(Role).includes(user.role)) return response.status(401).json({ error: "Your session has expired. Please sign in again." });
     request.user = user;
     next();
   } catch (error) { next(error); }

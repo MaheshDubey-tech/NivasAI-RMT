@@ -55,9 +55,8 @@ export default function AssistantPanel({ role, name }: { role: string; name: str
     try {
       const active = conversation ?? await api<Conversation>("assistant/conversations", { method: "POST", body: JSON.stringify({ language: "ENGLISH" }) });
       setConversation(active);
-      const role = window.localStorage.getItem("nivas_demo_role") ?? "";
       const clientMessageId = clientMessageIdRef.current ?? (clientMessageIdRef.current = crypto.randomUUID());
-      const response = await fetch(`/api/proxy/v1/assistant/conversations/${active.id}/messages/stream`, { method: "POST", headers: { "Content-Type": "application/json", "x-demo-role": role }, body: JSON.stringify({ content, clientMessageId }) });
+      const response = await fetch(`/api/proxy/v1/assistant/conversations/${active.id}/messages/stream`, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content, clientMessageId }) });
       if (!response.ok) { const problem = await response.json().catch(() => ({})); throw new Error(problem.error ?? "The assistant could not respond."); }
       if (!response.body) throw new Error("Streaming is not available in this browser.");
       const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = ""; let resultReceived = false;

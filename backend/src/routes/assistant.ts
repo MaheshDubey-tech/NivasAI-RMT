@@ -3,13 +3,13 @@ import multer from "multer";
 import { ConversationLanguage, ConversationMessageRole, Role, VoiceSessionStatus } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../lib/prisma";
-import { requireDemoRole } from "../middleware/auth";
+import { requireAuth } from "../middleware/auth";
 import { createAssistantReply, conversationPayload, hideAdminOnlyFields } from "../ai/assistant";
 import { getSarvamApiKey, currentTextModel } from "../ai/client";
 import { confirmPreparedAction, executeReadTool, prepareConfirmedTool } from "../ai/tools";
 
 export const assistantRouter = Router();
-assistantRouter.use(requireDemoRole);
+assistantRouter.use(requireAuth);
 
 const rateBuckets = new Map<string, { count: number; expiresAt: number }>();
 assistantRouter.use((req, res, next) => {

@@ -128,6 +128,8 @@ model User {
   id                String               @id @default(cuid())
   name              String
   email             String
+  passwordHash      String?              @map("password_hash")
+  authVersion       Int                  @default(0) @map("auth_version")
   phone             String?
   role              Role
   societyId         String

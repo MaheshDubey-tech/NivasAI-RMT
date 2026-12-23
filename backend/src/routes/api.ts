@@ -6,11 +6,11 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { ConversationLanguage, Prisma, Priority, Role, TicketStatus } from "@prisma/client";
 import { prisma } from "../lib/prisma";
-import { allowRoles, requireDemoRole } from "../middleware/auth";
+import { allowRoles, requireAuth } from "../middleware/auth";
 import { analyzeComplaint } from "../services/ai";
 
 export const apiRouter = Router();
-apiRouter.use(requireDemoRole);
+apiRouter.use(requireAuth);
 const admin = [Role.ADMIN];
 const userBrief = { id: true, name: true, email: true } as const;
 const ticketInclude = {
@@ -216,10 +216,10 @@ apiRouter.post("/admin/tickets/:id/assign", allowRoles(...admin), async (req, re
 apiRouter.get("/admin/people", allowRoles(...admin), async (req, res, next) => {
   try {
     const [users, departments] = await Promise.all([
-      prisma.user.findMany({ where: { societyId: req.user!.societyId }, select: { id: true, name: true, email: true, phone: true, role: true, department: true, flat: { include: { floor: { include: { building: true } } } } }, orderBy: [{ role: "asc" }, { name: "asc" }] }),
+      prisma.user.findMany({ where: { societyId: req.user!.societyId }, select: { id: true, name: true, email: true, phone: true, role: true, passwordHash: true, department: true, flat: { include: { floor: { include: { building: true } } } } }, orderBy: [{ role: "asc" }, { name: "asc" }] }),
       prisma.department.findMany({ where: { societyId: req.user!.societyId }, orderBy: { name: "asc" } }),
     ]);
-    res.json({ users, departments });
+    res.json({ users: users.map(({ passwordHash, ...user }) => ({ ...user, hasLogin: Boolean(passwordHash) })), departments });
   } catch (e) { next(e); }
 });
 

@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { PrismaClient, Priority, Role, TicketStatus } from "@prisma/client";
+import { hashPassword } from "../src/auth/credentials";
 
 const prisma = new PrismaClient();
 const categories: { name: string; department: string; issues: [string, string, Priority][] }[] = [
@@ -17,6 +18,11 @@ const categories: { name: string; department: string; issues: [string, string, P
 
 async function main() {
   const society = await prisma.society.upsert({ where: { slug: "nivas-residency" }, update: {}, create: { name: "Nivas Residency", slug: "nivas-residency" } });
+  const bootstrapEmail = process.env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase();
+  const bootstrapPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD;
+  if (Boolean(bootstrapEmail) !== Boolean(bootstrapPassword)) throw new Error("Set both BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD, or leave both unset");
+  if (bootstrapEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(bootstrapEmail)) throw new Error("BOOTSTRAP_ADMIN_EMAIL must be a valid email address");
+  if (bootstrapPassword && bootstrapPassword.length < 12) throw new Error("BOOTSTRAP_ADMIN_PASSWORD must be at least 12 characters");
   const oldLiftCategory = await prisma.issueCategory.findFirst({ where: { societyId: society.id, name: "Lift & Elevator" } });
   const exactLiftCategory = await prisma.issueCategory.findFirst({ where: { societyId: society.id, name: "Lift and Elevator" } });
   if (oldLiftCategory && exactLiftCategory) {
@@ -55,12 +61,27 @@ async function main() {
     ...Array.from({ length: 11 }, (_, i) => ({ name: ["Diya Shah", "Kabir Rao", "Anaya Iyer", "Vivaan Patel", "Myra Joshi", "Arjun Nair", "Sara Khan", "Reyansh Das", "Ishita Sen", "Aditya Roy", "Kiara Menon"][i], email: `resident${i + 2}@nivas.demo`, role: Role.RESIDENT, flatId: flats[i + 1].id })),
     { name: "Nivas Call Test Resident 1", email: "phone-test-8097074146@nivas.demo", phone: "8097074146", role: Role.RESIDENT, flatId: flats[12].id },
     { name: "Nivas Call Test Resident 2", email: "phone-test-8668998536@nivas.demo", phone: "8668998536", role: Role.RESIDENT, flatId: flats[13].id },
-    { name: "Nivas Admin", email: "admin@nivas.demo", role: Role.ADMIN, flatId: null },
+    { name: "Nivas Admin", email: process.env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase() || "admin@nivas.demo", role: Role.ADMIN, flatId: null },
     { name: "Ravi Kumar", email: "authority@nivas.demo", role: Role.AUTHORITY, flatId: null, departmentId: departments.get("Plumbing")! },
     { name: "Neha Verma", email: "authority2@nivas.demo", role: Role.AUTHORITY, flatId: null, departmentId: departments.get("Electrical")! },
     { name: "Imran Shaikh", email: "authority3@nivas.demo", role: Role.AUTHORITY, flatId: null, departmentId: departments.get("Housekeeping")! },
   ];
+  if (bootstrapEmail) {
+    const existingAdmin = await prisma.user.findFirst({ where: { societyId: society.id, role: Role.ADMIN }, orderBy: { createdAt: "asc" } });
+    if (existingAdmin && existingAdmin.email !== bootstrapEmail) {
+      const emailInUse = await prisma.user.findFirst({ where: { societyId: society.id, email: bootstrapEmail, id: { not: existingAdmin.id } }, select: { id: true } });
+      if (emailInUse) throw new Error("BOOTSTRAP_ADMIN_EMAIL is already assigned to another account");
+      await prisma.user.update({ where: { id: existingAdmin.id }, data: { email: bootstrapEmail } });
+    }
+  }
   for (const account of accounts) await prisma.user.upsert({ where: { societyId_email: { societyId: society.id, email: account.email } }, update: { name: account.name, role: account.role, flatId: account.flatId, departmentId: "departmentId" in account ? account.departmentId : null, ...( "phone" in account ? { phone: account.phone } : {}) }, create: { ...account, societyId: society.id } });
+  if (bootstrapEmail && bootstrapPassword) {
+    const admin = await prisma.user.findFirst({ where: { societyId: society.id, role: Role.ADMIN }, orderBy: { createdAt: "asc" } });
+    if (!admin) throw new Error("Seed an administrator before setting bootstrap credentials");
+    const emailInUse = await prisma.user.findFirst({ where: { societyId: society.id, email: bootstrapEmail, id: { not: admin.id } }, select: { id: true } });
+    if (emailInUse) throw new Error("BOOTSTRAP_ADMIN_EMAIL is already assigned to another account");
+    await prisma.user.update({ where: { id: admin.id }, data: { email: bootstrapEmail, passwordHash: admin.passwordHash ?? await hashPassword(bootstrapPassword) } });
+  }
   const residentUsers = await prisma.user.findMany({ where: { societyId: society.id, role: Role.RESIDENT }, orderBy: { email: "asc" } });
   const issueRows = await prisma.issueKnowledgeBase.findMany({ where: { societyId: society.id }, include: { category: true } });
   const samples: { issue: string; description: string; status: TicketStatus; priority: Priority }[] = [

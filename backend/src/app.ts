@@ -3,8 +3,8 @@ import express from "express";
 import { apiRouter } from "./routes/api";
 import { ZodError } from "zod";
 import { assistantRouter } from "./routes/assistant";
-import { demoRouter } from "./routes/demo";
 import { integrationsRouter } from "./routes/integrations";
+import { authRouter } from "./routes/auth";
 
 declare global {
   namespace Express { interface Request { rawBody?: Buffer } }
@@ -21,7 +21,7 @@ app.get("/health", (_request, response) => {
   response.status(200).json({ status: "ok", service: "nivas-ai-api" });
 });
 
-app.use("/api/v1/demo", demoRouter);
+app.use("/api/v1/auth", authRouter);
 app.use("/api/v1/integrations", integrationsRouter);
 app.use("/api/v1/assistant", assistantRouter);
 app.use("/api/v1", apiRouter);
