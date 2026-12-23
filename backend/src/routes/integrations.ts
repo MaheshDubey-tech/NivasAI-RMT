@@ -219,11 +219,16 @@ export function attachPlivoLiveAudio(server: Server) {
       }
       processingTurn = true;
       const turnGeneration = generation;
+      const startedAt = Date.now();
       try {
         console.info("Processing live Plivo transcript", callId, text);
         const reply = await answerLivePhoneTurn(callId, session, text);
+        const llmMs = Date.now() - startedAt;
         if (turnGeneration !== generation || plivoSocket.readyState !== WebSocket.OPEN) return;
+        const ttsStart = Date.now();
         const audio = await synthesizeLiveAudio(reply, session.language);
+        const ttsMs = Date.now() - ttsStart;
+        console.info("Live Plivo turn timing", callId, { llmMs, ttsMs, totalMs: Date.now() - startedAt, audioBytes: audio.length });
         if (turnGeneration === generation && plivoSocket.readyState === WebSocket.OPEN) sendAudio(audio, turnGeneration);
       } catch (error) {
         console.error("Live Plivo turn failed", error instanceof Error ? error.message : "unknown error");
@@ -242,14 +247,14 @@ export function attachPlivoLiveAudio(server: Server) {
         model: process.env.SARVAM_STT_MODEL?.trim() || "saaras:v4",
         language_code: "auto",
         mode: "codemix",
-        stream_type: "balanced",
+        stream_type: "fast",
         endpointing: "vad",
         encoding: "mulaw",
         sample_rate: "8000",
-        threshold: "0.3",
-        prefix_padding_ms: "350",
-        silence_duration_ms: "900",
-        min_speech_duration_ms: "250",
+        threshold: "0.28",
+        prefix_padding_ms: "300",
+        silence_duration_ms: "550",
+        min_speech_duration_ms: "200",
         prompt: "Transcribe an Indian residential society support call. The caller may use Indian English, Hindi, or Hinglish. Preserve names, building or tower names, flat numbers, issue details, and corrections accurately.",
         keyterms: JSON.stringify(["Nivas", "society", "residential society", "maintenance", "water leakage", "water supply", "plumbing", "lift", "elevator", "electricity", "power outage", "security", "complaint", "flat number", "tower", "parking", "garbage", "noise"]),
       });
