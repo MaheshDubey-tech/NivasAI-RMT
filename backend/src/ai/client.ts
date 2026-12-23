@@ -9,3 +9,7 @@ export function sarvamChatRequest(body: Record<string, unknown>) {
 export function currentTextModel() {
   return process.env.SARVAM_TEXT_MODEL?.trim() || "sarvam-105b";
 }
+
+export function currentPhoneModel() {
+  return process.env.SARVAM_PHONE_MODEL?.trim() || "sarvam-105b-conversations";
+}

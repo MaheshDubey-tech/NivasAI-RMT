@@ -9,7 +9,7 @@ import { analyzeComplaint } from "../services/ai";
 import { createAssistantReply, hideAdminOnlyFields } from "../ai/assistant";
 import { confirmPreparedAction } from "../ai/tools";
 import type { SessionUser } from "../middleware/auth";
-import { sarvamChatRequest, currentTextModel } from "../ai/client";
+import { sarvamChatRequest, currentPhoneModel } from "../ai/client";
 
 export const integrationsRouter = Router();
 
@@ -398,10 +398,10 @@ async function replyToGuestCaller(session: PhoneSession, text: string) {
     return responseText;
   }
   const history = [...session.history.slice(-10), { role: "user" as const, content: text }];
-  const response = await sarvamChatRequest({ model: currentTextModel(), messages: [
+  const response = await sarvamChatRequest({ model: currentPhoneModel(), messages: [
     { role: "system", content: `You are Nivas AI answering general questions over a phone call. Keep answers concise and speak naturally in ${language === ConversationLanguage.HINGLISH ? "natural Hinglish written in Roman script; do not use Devanagari" : "English"}. This caller is not linked to a resident account. Never access or claim to know private tickets, resident details, status, or priority. Never claim to have saved or submitted a complaint. If the caller describes a problem, tell them to have their society administrator link the caller number to their resident account before calling to submit it.` },
     ...history,
-  ], max_tokens: 260, stream: false });
+  ], max_tokens: 180, stream: false });
   if (!response.ok) throw Object.assign(new Error(`Sarvam chat request failed (${response.status}).`), { statusCode: response.status, code: "SARVAM_REQUEST_FAILED" });
   const payload = await response.json() as { choices?: { message?: { content?: string | null } }[] };
   const answer = payload.choices?.[0]?.message?.content?.trim() || "I’m having trouble answering right now. Please try again in a moment.";

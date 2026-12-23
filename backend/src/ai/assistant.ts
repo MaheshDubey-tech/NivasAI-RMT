@@ -1,7 +1,7 @@
 import { ConversationMessageRole, Role, type Conversation, type ConversationMessage } from "@prisma/client";
 import { prisma } from "../lib/prisma";
 import type { SessionUser } from "../middleware/auth";
-import { sarvamChatRequest, currentTextModel } from "./client";
+import { sarvamChatRequest, currentTextModel, currentPhoneModel } from "./client";
 import { assistantInstructions } from "./prompts";
 import { executeReadTool, isConfirmationTool, sarvamToolsForRole, prepareConfirmedTool } from "./tools";
 
@@ -36,15 +36,18 @@ export function hideAdminOnlyFields(value: unknown, role: Role): unknown {
 
 export async function createAssistantReply(actor: SessionUser, conversation: Conversation, _messageId: string, onTextDelta?: (delta: string) => void, surface: "web" | "whatsapp" | "phone" = "web"): Promise<{ message: ConversationMessage; pendingActions: PendingAction[] }> {
   const pendingActions: PendingAction[] = [];
-  const maxToolCalls = surface === "phone" ? 3 : Math.max(1, Math.min(8, Number(process.env.AI_MAX_TOOL_CALLS ?? 5)));
+  const maxToolCalls = surface === "phone" ? 2 : Math.max(1, Math.min(8, Number(process.env.AI_MAX_TOOL_CALLS ?? 5)));
+  const model = surface === "phone" ? currentPhoneModel() : currentTextModel();
   let toolCallsUsed = 0;
   let responseText = "";
 
   for (let round = 0; round <= maxToolCalls; round++) {
-    const stored = await prisma.conversationMessage.findMany({ where: { conversationId: conversation.id }, orderBy: { createdAt: "asc" }, take: 80 });
+    const stored = surface === "phone"
+      ? (await prisma.conversationMessage.findMany({ where: { conversationId: conversation.id }, orderBy: { createdAt: "desc" }, take: 16 })).reverse()
+      : await prisma.conversationMessage.findMany({ where: { conversationId: conversation.id }, orderBy: { createdAt: "asc" }, take: 80 });
     const messages: ChatMessage[] = [{ role: "system", content: assistantInstructions(actor.role as Role, conversation.language, surface) }, ...toChatMessages(stored)];
     let toolCalls: ToolCall[] = [];
-    const response = await sarvamChatRequest({ model: currentTextModel(), messages, tools: sarvamToolsForRole(actor.role), tool_choice: "auto", max_tokens: surface === "phone" ? 700 : 1800, stream: Boolean(onTextDelta) });
+    const response = await sarvamChatRequest({ model, messages, tools: sarvamToolsForRole(actor.role), tool_choice: "auto", max_tokens: surface === "phone" ? 220 : 1800, stream: Boolean(onTextDelta) });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({})) as { error?: { message?: string }; detail?: string };
       throw Object.assign(new Error(problem.error?.message ?? problem.detail ?? `Sarvam chat request failed (${response.status}).`), { statusCode: response.status, code: response.status === 403 ? "SARVAM_INVALID_KEY" : "SARVAM_REQUEST_FAILED" });
@@ -102,7 +105,7 @@ export async function createAssistantReply(actor: SessionUser, conversation: Con
   if (!responseText) responseText = "I couldn't produce a clear answer. Please rephrase your request, or use the standard complaint form.";
   if (surface === "whatsapp" && pendingActions.length) responseText += "\n\nReply YES to submit this complaint, or NO to cancel.";
   if (surface === "phone" && pendingActions.length) responseText += " Please say yes to submit it, or no to cancel.";
-  const assistantMessage = await prisma.conversationMessage.create({ data: { conversationId: conversation.id, role: ConversationMessageRole.ASSISTANT, content: responseText, language: conversation.language, metadata: { model: currentTextModel(), provider: "Sarvam", pendingActionIds: pendingActions.map((action) => action.id), surface } } });
+  const assistantMessage = await prisma.conversationMessage.create({ data: { conversationId: conversation.id, role: ConversationMessageRole.ASSISTANT, content: responseText, language: conversation.language, metadata: { model, provider: "Sarvam", pendingActionIds: pendingActions.map((action) => action.id), surface } } });
   return { message: assistantMessage, pendingActions: hideAdminOnlyFields(pendingActions, actor.role) as PendingAction[] };
 }
 
