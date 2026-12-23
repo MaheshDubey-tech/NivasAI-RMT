@@ -186,6 +186,7 @@ export function attachPlivoLiveAudio(server: Server) {
     let generation = 0;
     let isSpeaking = false;
     let processingTurn = false;
+    let pendingTranscripts: string[] = [];
     const stopPlayback = () => {
       generation += 1;
       if (playback) clearInterval(playback);
@@ -210,10 +211,16 @@ export function attachPlivoLiveAudio(server: Server) {
       }, 20);
     };
     const processTurn = async (text: string) => {
-      if (!text || processingTurn) return;
+      if (!text) return;
+      if (processingTurn) {
+        pendingTranscripts.push(text);
+        console.info("Queued Sarvam transcript during active turn", callId, text);
+        return;
+      }
       processingTurn = true;
       const turnGeneration = generation;
       try {
+        console.info("Processing live Plivo transcript", callId, text);
         const reply = await answerLivePhoneTurn(callId, session, text);
         if (turnGeneration !== generation || plivoSocket.readyState !== WebSocket.OPEN) return;
         const audio = await synthesizeLiveAudio(reply, session.language);
@@ -222,19 +229,39 @@ export function attachPlivoLiveAudio(server: Server) {
         console.error("Live Plivo turn failed", error instanceof Error ? error.message : "unknown error");
       } finally {
         processingTurn = false;
+        if (pendingTranscripts.length > 0 && plivoSocket.readyState === WebSocket.OPEN) {
+          const combined = pendingTranscripts.splice(0).join(" ").trim();
+          if (combined) void processTurn(combined);
+        }
       }
     };
     const connectStt = () => {
       const apiKey = process.env.SARVAM_API_KEY?.trim();
       if (!apiKey) return plivoSocket.close(1011, "Speech recognition is not configured");
-      const params = new URLSearchParams({ model: "saaras:v4", language_code: "auto", mode: "codemix", stream_type: "fast", endpointing: "vad", encoding: "mulaw", sample_rate: "8000", threshold: "0.15", prefix_padding_ms: "300", silence_duration_ms: "450", min_speech_duration_ms: "150", prompt: "Transcribe an Indian residential society support call. The caller may use Indian English, Hindi, or Hinglish. Preserve names, building or tower names, flat numbers, issue details, and corrections accurately.", keyterms: JSON.stringify(["Nivas", "society", "residential society", "maintenance", "water leakage", "water supply", "plumbing", "lift", "elevator", "electricity", "power outage", "security", "complaint", "flat number", "tower", "parking", "garbage", "noise"]) });
+      const params = new URLSearchParams({
+        model: process.env.SARVAM_STT_MODEL?.trim() || "saaras:v4",
+        language_code: "auto",
+        mode: "codemix",
+        stream_type: "balanced",
+        endpointing: "vad",
+        encoding: "mulaw",
+        sample_rate: "8000",
+        threshold: "0.3",
+        prefix_padding_ms: "350",
+        silence_duration_ms: "900",
+        min_speech_duration_ms: "250",
+        prompt: "Transcribe an Indian residential society support call. The caller may use Indian English, Hindi, or Hinglish. Preserve names, building or tower names, flat numbers, issue details, and corrections accurately.",
+        keyterms: JSON.stringify(["Nivas", "society", "residential society", "maintenance", "water leakage", "water supply", "plumbing", "lift", "elevator", "electricity", "power outage", "security", "complaint", "flat number", "tower", "parking", "garbage", "noise"]),
+      });
       stt = new WebSocket(`wss://api.sarvam.ai/speech-to-text-realtime/ws?${params}`, { headers: { "API-SUBSCRIPTION-KEY": apiKey }, perMessageDeflate: false });
       stt.on("open", () => {
+        console.info("Sarvam realtime STT connected", callId);
         for (const frame of pendingAudio.splice(0)) stt?.send(frame, { binary: true });
       });
       stt.on("message", (raw) => {
         let event: any;
         try { event = JSON.parse(raw.toString()); } catch { return; }
+        if (event.event === "session.begin") console.info("Sarvam realtime session started", callId, event.request_id ?? "");
         if (event.event === "vad.speech_start" && isSpeaking) stopPlayback();
         if (event.event === "transcript.final") {
           const text = String(event.text ?? event.data?.text ?? event.data?.transcript ?? "").trim();
@@ -243,7 +270,7 @@ export function attachPlivoLiveAudio(server: Server) {
         if (event.event === "error") console.error("Sarvam realtime speech error", event.code ?? "unknown", event.message ?? "");
       });
       stt.on("error", (error) => console.error("Sarvam realtime socket error", error.message));
-      stt.on("close", (code) => console.warn("Sarvam realtime socket closed", code));
+      stt.on("close", (code, reason) => console.warn("Sarvam realtime socket closed", code, reason.toString()));
     };
 
     plivoSocket.on("message", (raw) => {
@@ -254,10 +281,10 @@ export function attachPlivoLiveAudio(server: Server) {
         streamId = String(event.start.streamId ?? "");
         session.lastActivity = Date.now();
         connectStt();
-      } else if (event.event === "media" && event.media?.payload && stt) {
+      } else if (event.event === "media" && event.media?.payload && (!event.media.track || event.media.track === "inbound") && stt) {
         const frame = Buffer.from(String(event.media.payload), "base64");
         if (stt.readyState === WebSocket.OPEN) stt.send(frame, { binary: true });
-        else if (pendingAudio.length < 100) pendingAudio.push(frame);
+        else if (pendingAudio.length < 150) pendingAudio.push(frame);
       } else if (event.event === "stop") {
         plivoSocket.close(1000, "Call ended");
       }

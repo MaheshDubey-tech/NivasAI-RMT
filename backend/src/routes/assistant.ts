@@ -169,7 +169,10 @@ assistantRouter.post("/voice-sessions/:id/turn", voiceUpload.single("audio"), as
     const audioBytes = new Uint8Array(file.buffer.byteLength); audioBytes.set(file.buffer);
     audioForm.append("file", new Blob([audioBytes.buffer], { type: file.mimetype || "audio/webm" }), file.originalname || "voice.webm");
     audioForm.append("model", process.env.SARVAM_STT_MODEL?.trim() || "saaras:v4");
-    audioForm.append("mode", "transcribe");
+    audioForm.append("mode", session.language === "HINGLISH" ? "codemix" : "transcribe");
+    if (session.language === "HINDI") audioForm.append("language_code", "hi-IN");
+    else if (session.language === "ENGLISH") audioForm.append("language_code", "en-IN");
+    audioForm.append("keyterms", JSON.stringify(["Nivas", "society", "maintenance", "water leakage", "plumbing", "lift", "elevator", "electricity", "security", "complaint", "flat number", "tower", "parking", "garbage", "noise"]));
     const stt = await fetch("https://api.sarvam.ai/speech-to-text", { method: "POST", headers: { "api-subscription-key": apiKey }, body: audioForm });
     const sttPayload = await stt.json() as { transcript?: string; error?: { message?: string }; detail?: string };
     if (!stt.ok || !sttPayload.transcript?.trim()) return res.status(502).json({ error: sttPayload.error?.message ?? sttPayload.detail ?? "Sarvam could not transcribe that recording." });
