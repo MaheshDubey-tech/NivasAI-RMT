@@ -17,4 +17,4 @@ async function proxy(request: NextRequest) {
   return new NextResponse(upstream.body, { status: upstream.status, headers: responseHeaders });
 }
 
-export { proxy as GET, proxy as POST, proxy as PATCH, proxy as DELETE };
+export { proxy as GET, proxy as POST, proxy as PUT, proxy as PATCH, proxy as DELETE };
