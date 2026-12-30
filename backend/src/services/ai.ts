@@ -1,6 +1,6 @@
 import { Priority } from "@prisma/client";
 import { z } from "zod";
-import { sarvamChatRequest, currentTextModel } from "../ai/client";
+import { sarvamChatRequest, currentTextModel, currentPhoneModel } from "../ai/client";
 
 const analysisSchema = z.object({
   category: z.string().min(1).max(80),
@@ -76,17 +76,18 @@ function fallback(description: string, catalog: IssueCatalogItem[]): Analysis {
   return { ...normalizeToCatalog(data, catalog), provider: "Demo fallback", isFallback: true };
 }
 
-export async function analyzeComplaint(description: string, catalog: IssueCatalogItem[]): Promise<Analysis> {
+export async function analyzeComplaint(description: string, catalog: IssueCatalogItem[], options?: { fast?: boolean }): Promise<Analysis> {
+  const model = options?.fast ? currentPhoneModel() : currentTextModel();
   try {
     const response = await sarvamChatRequest({
-      model: currentTextModel(),
+      model,
       messages: [
         { role: "system", content: "Analyze the residential complaint using the supplied catalog. Return one catalog category and, when supported, one issue from that category. Recommend priority, department, summary, safety concern, confidence from 0 to 1, missing information, concise follow-up questions, related complaint references only from supplied records, and next action. Never claim an action was completed. Use URGENT only when the resident explicitly describes immediate danger, such as a person trapped, fire, smoke, sparking or exposed live wires, gas leak, collapse, violence, or serious injury. Do not infer immediate danger from ordinary water leaks, discomfort, or possible future damage; use HIGH at most when a prompt response is appropriate." },
         { role: "user", content: `CATALOG AND APPROVED RELATED RECORDS:\n${JSON.stringify(catalog)}\n\nRESIDENT COMPLAINT:\n${description}` },
       ],
       response_format: { type: "json_schema", json_schema: { name: "nivas_complaint_analysis", strict: true, schema } },
-      max_tokens: 1400,
-    });
+      max_tokens: options?.fast ? 400 : 1400,
+    }, options?.fast ? 4500 : undefined);
     if (!response.ok) throw new Error(`Sarvam request failed (${response.status})`);
     const completion = await response.json() as { choices?: { message?: { content?: string | null } }[] };
     const content = completion.choices?.[0]?.message?.content;
@@ -101,7 +102,7 @@ export async function analyzeComplaint(description: string, catalog: IssueCatalo
         ? "Sarvam suggested extra urgency, but the description did not state immediate danger. Review the priority and contact emergency services if anyone is at risk."
         : parsed.explanation,
     };
-    return { ...normalizeToCatalog(safetyChecked, catalog), provider: currentTextModel(), isFallback: false };
+    return { ...normalizeToCatalog(safetyChecked, catalog), provider: model, isFallback: false };
   } catch (error) {
     console.warn("Sarvam complaint analysis failed; using labelled fallback", error instanceof Error ? error.message : "unknown error");
     return fallback(description, catalog);

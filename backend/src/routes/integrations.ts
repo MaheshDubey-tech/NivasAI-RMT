@@ -661,6 +661,7 @@ integrationsRouter.post("/voice/complaints", async (req, res, next) => {
     if (!authorized(req)) return res.status(401).json({ error: "Voice integration is not configured" });
     const input = schema.parse(req.body);
     const caller = normalizePhone(input.callerPhone);
+    console.info("Sarvam voice complaint request", { interactionId: input.interactionId, callerSuffix: caller?.slice(-4) ?? "invalid", descriptionLength: input.description.length });
     if (!caller) return res.status(400).json({ error: "The caller number is not valid" });
 
     const residents = await prisma.user.findMany({ where: { role: Role.RESIDENT, phone: { not: null } }, select: { id: true, role: true, societyId: true, phone: true, flatId: true } });
@@ -679,8 +680,10 @@ integrationsRouter.post("/voice/complaints", async (req, res, next) => {
       return res.status(200).json({ accepted: true, status: existing.status, message: "Your concern has already been submitted to your community team." });
     }
 
+    const startedAt = Date.now();
     const issues = await prisma.issueKnowledgeBase.findMany({ where: { societyId: resident.societyId, active: true }, include: { category: true, department: true } });
-    const analysis = await analyzeComplaint(input.description, issues.map((issue) => ({ name: issue.name, category: issue.category.name, department: issue.department.name, description: issue.description })));
+    const analysis = await analyzeComplaint(input.description, issues.map((issue) => ({ name: issue.name, category: issue.category.name, department: issue.department.name, description: issue.description })), { fast: true });
+    console.info("Sarvam voice complaint analyzed", { interactionId: input.interactionId, analysisMs: Date.now() - startedAt, provider: analysis.provider, isFallback: analysis.isFallback, category: analysis.category });
     const category = await prisma.issueCategory.findFirst({ where: { societyId: resident.societyId, name: { equals: analysis.category, mode: "insensitive" } } });
     if (!category) return res.status(422).json({ accepted: false, code: "CATEGORY_UNCLEAR", message: "I couldn't match that concern to a community category. Please describe the area or issue once more." });
     const issue = issues.find((candidate) => candidate.categoryId === category.id && candidate.name.toLowerCase() === analysis.issueName?.toLowerCase());
@@ -701,7 +704,7 @@ integrationsRouter.post("/voice/complaints", async (req, res, next) => {
           priority: analysis.priority ?? Priority.MEDIUM, departmentId: department.id, status: TicketStatus.SUBMITTED,
           updates: { create: { actorId: resident.id, status: TicketStatus.SUBMITTED, comment: "Complaint submitted by phone" } },
         } });
-        await tx.aIAnalysis.create({ data: { ticketId: created.id, input: input.description, ...analysis, provider: "sarvam-105b", language: ConversationLanguage.ENGLISH } });
+        await tx.aIAnalysis.create({ data: { ticketId: created.id, input: input.description, ...analysis, provider: analysis.provider, language: ConversationLanguage.ENGLISH } });
         return created;
       });
     } catch (error) {
