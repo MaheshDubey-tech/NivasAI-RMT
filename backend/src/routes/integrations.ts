@@ -726,6 +726,9 @@ integrationsRouter.get("/voice/outbound/status", (_req, res) => {
 const outboundContextSchema = z.object({
   phoneNumber: z.string().min(8).max(24).optional(),
   callerPhone: z.string().min(8).max(24).optional(),
+  user_phone_number: z.string().min(8).max(24).optional(),
+  phone: z.string().min(8).max(24).optional(),
+  to: z.string().min(8).max(24).optional(),
 });
 
 /** Called by the Sarvam Voice Agent "When the call starts" tool so one agent handles both inbound resident calls and outbound service dispatch calls. */
@@ -733,8 +736,14 @@ integrationsRouter.post("/voice/outbound-context", async (req, res, next) => {
   try {
     if (!authorized(req)) return res.status(401).json({ error: "Voice integration is not configured" });
     const input = outboundContextSchema.parse(req.body ?? {});
-    const rawPhone = input.phoneNumber ?? input.callerPhone ?? "";
+    const rawPhone = input.phoneNumber ?? input.callerPhone ?? input.user_phone_number ?? input.phone ?? input.to ?? "";
     const context = rawPhone ? await getOutboundDispatchContext(rawPhone) : null;
+    console.info("Sarvam outbound context lookup", {
+      phoneSuffix: rawPhone ? rawPhone.replace(/\D/g, "").slice(-4) : "none",
+      bodyKeys: Object.keys((req.body ?? {}) as Record<string, unknown>),
+      found: Boolean(context),
+      ticketId: context?.ticketId ?? null,
+    });
     if (!context) {
       return res.json({ mode: "inbound_resident", hasAssignment: false });
     }
@@ -752,6 +761,8 @@ integrationsRouter.post("/voice/outbound-context", async (req, res, next) => {
       summary: context.summary,
       description: context.description,
       residentName: context.residentName,
+      openingLine: `Hello ${context.technicianName}, I am calling from Nivas Residency regarding a ${context.priority} priority ${context.department} issue: ${context.issue} at ${context.location}. Please confirm if you can attend to this and share your expected ETA.`,
+      agentInstruction: "THIS IS AN OUTBOUND DISPATCH CALL TO A SERVICE TECHNICIAN. DO NOT ask for a complaint. Immediately explain the issue, location, department, and priority, ask for confirmation and ETA, call record_nivas_dispatch_response, and end the call.",
     });
   } catch (error) { next(error); }
 });
