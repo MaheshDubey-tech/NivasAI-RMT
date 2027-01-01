@@ -786,22 +786,26 @@ integrationsRouter.post("/voice/outbound-result", async (req, res, next) => {
       ?? (context?.authorityId ? await prisma.user.findFirst({ where: { id: context.authorityId, societyId: ticket.societyId }, select: { id: true, name: true, phone: true } }) : null);
     if (!authority) return res.status(403).json({ ok: false, message: "Service staff member not found for this ticket." });
 
+    const technicianLabel = context?.technicianName ?? authority.name;
     const acceptedFlag = input.accepted === true || (typeof input.accepted === "string" && /^(true|yes|haan|han|ok|accepted|confirmed)$/i.test(input.accepted.trim()));
     const nextStatus = acceptedFlag && ([TicketStatus.SUBMITTED, TicketStatus.UNDER_REVIEW, TicketStatus.ASSIGNED, TicketStatus.REOPENED] as TicketStatus[]).includes(ticket.status)
       ? TicketStatus.IN_PROGRESS
       : undefined;
 
     const commentParts = [
-      acceptedFlag ? `${authority.name} confirmed via outbound AI call and will work on this issue.` : `Outbound AI dispatch call reached ${authority.name}.`,
+      acceptedFlag ? `${technicianLabel} confirmed via outbound AI call and will work on this issue.` : `Outbound AI dispatch call reached ${technicianLabel}.`,
       input.eta ? `ETA: ${input.eta}.` : null,
       input.notes ? input.notes : null,
     ].filter(Boolean);
 
     await prisma.$transaction(async (tx) => {
       if (nextStatus) {
-        const activeAssignment = await tx.ticketAssignment.findFirst({ where: { ticketId: ticket.id, authorityId: authority.id, endedAt: null } });
-        if (!activeAssignment) {
-          await tx.ticketAssignment.create({ data: { ticketId: ticket.id, authorityId: authority.id, assignedBy: "sarvam-outbound" } });
+        const isAuthorityUser = await tx.user.findFirst({ where: { id: authority.id, role: Role.AUTHORITY }, select: { id: true } });
+        if (isAuthorityUser) {
+          const activeAssignment = await tx.ticketAssignment.findFirst({ where: { ticketId: ticket.id, authorityId: authority.id, endedAt: null } });
+          if (!activeAssignment) {
+            await tx.ticketAssignment.create({ data: { ticketId: ticket.id, authorityId: authority.id, assignedBy: "sarvam-outbound" } });
+          }
         }
         await tx.ticket.update({ where: { id: ticket.id }, data: { status: nextStatus } });
       }
@@ -813,7 +817,7 @@ integrationsRouter.post("/voice/outbound-result", async (req, res, next) => {
           ticketId: ticket.id,
           type: "STATUS_UPDATE",
           title: acceptedFlag ? "Service team notified" : "Complaint dispatch update",
-          body: acceptedFlag ? `${authority.name} has been briefed and confirmed work on your concern${input.eta ? ` (ETA: ${input.eta})` : ""}.` : `${authority.name} was contacted regarding your concern.`,
+          body: acceptedFlag ? `${technicianLabel} has been briefed and confirmed work on your concern${input.eta ? ` (ETA: ${input.eta})` : ""}.` : `${technicianLabel} was contacted regarding your concern.`,
           link: `/tickets/${ticket.id}`,
         },
       });

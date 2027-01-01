@@ -69,6 +69,44 @@ export async function getOutboundDispatchContext(phone: string): Promise<Outboun
   if (cached) return cached;
 
   // Fallback to DB in case the server restarted while the call was connecting.
+  const testPhoneRaw = process.env.SARVAM_TEST_DISPATCH_PHONE?.trim() || "";
+  const testPhone = testPhoneRaw ? normalizePhoneE164(testPhoneRaw) : null;
+  const testName = process.env.SARVAM_TEST_DISPATCH_NAME?.trim() || "Rohit";
+
+  if (testPhone && normalized === testPhone) {
+    const latest = await prisma.ticket.findFirst({
+      where: { status: { in: [TicketStatus.SUBMITTED, TicketStatus.UNDER_REVIEW, TicketStatus.ASSIGNED, TicketStatus.REOPENED] } },
+      orderBy: { createdAt: "desc" },
+      include: {
+        resident: { select: { name: true } },
+        flat: { include: { floor: { include: { building: true } } } },
+        category: true,
+        issue: true,
+        department: true,
+      },
+    });
+    if (latest) {
+      const actor = await prisma.user.findFirst({ where: { societyId: latest.societyId, role: Role.ADMIN }, select: { id: true } });
+      return {
+        ticketId: latest.id,
+        ticketNumber: latest.ticketNumber,
+        societyId: latest.societyId,
+        authorityId: actor?.id ?? latest.residentId,
+        technicianName: testName,
+        technicianPhone: normalized,
+        department: latest.department?.name ?? "Maintenance",
+        category: latest.category.name,
+        issue: latest.issue?.name ?? latest.customIssue ?? latest.category.name,
+        location: `${latest.flat.floor.building.name}, Floor ${latest.flat.floor.number}, Flat ${latest.flat.number}`,
+        priority: latest.priority,
+        description: latest.description,
+        summary: latest.summary ?? latest.description.slice(0, 200),
+        residentName: latest.resident.name,
+        createdAt: Date.now(),
+      };
+    }
+  }
+
   const authorities = await prisma.user.findMany({
     where: { role: Role.AUTHORITY, phone: { not: null } },
     select: { id: true, name: true, phone: true, societyId: true, departmentId: true },
@@ -156,6 +194,10 @@ export async function triggerServiceOutboundCall(ticketId: string, options?: { a
     });
     if (!ticket) return { triggered: false, reason: "ticket_not_found" };
 
+    const testPhoneRaw = process.env.SARVAM_TEST_DISPATCH_PHONE?.trim() || "";
+    const testPhone = testPhoneRaw ? normalizePhoneE164(testPhoneRaw) : null;
+    const testName = process.env.SARVAM_TEST_DISPATCH_NAME?.trim() || "Rohit";
+
     let authority: { id: string; name: string; phone: string | null } | null = null;
     if (options?.authorityId) {
       authority = await prisma.user.findFirst({
@@ -172,8 +214,13 @@ export async function triggerServiceOutboundCall(ticketId: string, options?: { a
       });
     }
 
-    const technicianPhone = authority?.phone ? normalizePhoneE164(authority.phone) : null;
-    if (!authority || !technicianPhone) {
+    const technicianPhone = testPhone ?? (authority?.phone ? normalizePhoneE164(authority.phone) : null);
+    const technicianName = testPhone ? testName : (authority?.name ?? testName);
+    const fallbackActorId = authority?.id ?? ticket.assignments[0]?.authority.id ?? (
+      await prisma.user.findFirst({ where: { societyId: ticket.societyId, role: Role.ADMIN }, select: { id: true } })
+    )?.id ?? ticket.residentId;
+
+    if (!technicianPhone) {
       console.info("Sarvam outbound skipped: no service staff phone number", { ticketId: ticket.id, departmentId: ticket.departmentId });
       return { triggered: false, reason: "no_authority_phone" };
     }
@@ -182,8 +229,8 @@ export async function triggerServiceOutboundCall(ticketId: string, options?: { a
       ticketId: ticket.id,
       ticketNumber: ticket.ticketNumber,
       societyId: ticket.societyId,
-      authorityId: authority.id,
-      technicianName: authority.name,
+      authorityId: fallbackActorId,
+      technicianName,
       technicianPhone,
       department: ticket.department?.name ?? "Maintenance",
       category: ticket.category.name,
@@ -241,7 +288,7 @@ export async function triggerServiceOutboundCall(ticketId: string, options?: { a
       console.error("Sarvam outbound call failed", { ticketId: ticket.id, status: response.status, body: text.slice(0, 300) });
       return { triggered: false, reason: "sarvam_error", status: response.status };
     }
-    console.info("Sarvam outbound call triggered", { ticketId: ticket.id, authorityId: authority.id, reason: options?.reason ?? "new_complaint", body: text.slice(0, 200) });
+    console.info("Sarvam outbound call triggered", { ticketId: ticket.id, authorityId: fallbackActorId, technicianName, isTestOverride: Boolean(testPhone), reason: options?.reason ?? "new_complaint", body: text.slice(0, 200) });
     return { triggered: true };
   } catch (error) {
     console.error("Sarvam outbound call exception", { ticketId, error: error instanceof Error ? error.message : "unknown error" });
