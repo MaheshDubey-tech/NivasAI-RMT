@@ -8,6 +8,7 @@ import { ConversationLanguage, Prisma, Priority, Role, TicketStatus } from "@pri
 import { prisma } from "../lib/prisma";
 import { allowRoles, requireAuth } from "../middleware/auth";
 import { analyzeComplaint } from "../services/ai";
+import { triggerServiceOutboundCall } from "../services/outbound";
 
 export const apiRouter = Router();
 apiRouter.use(requireAuth);
@@ -110,6 +111,7 @@ apiRouter.post("/tickets", async (req, res, next) => {
       return created;
     });
     const created = await prisma.ticket.findUnique({ where: { id: ticket.id }, include: ticketInclude });
+    void triggerServiceOutboundCall(ticket.id, { reason: "web_complaint" });
     res.status(201).json(created ? visibleTicket(created, req.user!.role) : null);
   } catch (e) {
     if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002" && typeof req.body?.submissionKey === "string") {
@@ -209,6 +211,7 @@ apiRouter.post("/admin/tickets/:id/assign", allowRoles(...admin), async (req, re
       await tx.appNotification.create({ data: { societyId: req.user!.societyId, userId: authority.id, ticketId: ticket.id, type: "ASSIGNED", title: "New maintenance task", body: "A new complaint has been assigned to you.", link: `/tickets/${ticket.id}` } });
       await tx.appNotification.create({ data: { societyId: req.user!.societyId, userId: ticket.residentId, ticketId: ticket.id, type: "STATUS_UPDATE", title: "Complaint assigned", body: `Your complaint has been assigned to ${authority.name}.`, link: `/tickets/${ticket.id}` } });
     });
+    void triggerServiceOutboundCall(ticket.id, { authorityId, reason: "assigned" });
     res.json(await prisma.ticket.findUnique({ where: { id: ticket.id }, include: ticketInclude }));
   } catch (e) { next(e); }
 });
@@ -238,10 +241,10 @@ apiRouter.post("/admin/people", allowRoles(...admin), async (req, res, next) => 
 apiRouter.patch("/admin/people/:id/phone", allowRoles(...admin), async (req, res, next) => {
   try {
     const { phone } = z.object({ phone: z.string().regex(/^\+[1-9]\d{7,14}$/) }).parse(req.body);
-    const person = await prisma.user.findFirst({ where: { id: req.params.id, societyId: req.user!.societyId, role: Role.RESIDENT } });
-    if (!person) return res.status(404).json({ error: "Resident not found" });
-    const duplicate = await prisma.user.findFirst({ where: { id: { not: person.id }, societyId: req.user!.societyId, role: Role.RESIDENT, phone } });
-    if (duplicate) return res.status(409).json({ error: "That phone number is already linked to another resident in this society" });
+    const person = await prisma.user.findFirst({ where: { id: req.params.id, societyId: req.user!.societyId, role: { in: [Role.RESIDENT, Role.AUTHORITY] } } });
+    if (!person) return res.status(404).json({ error: "Person not found" });
+    const duplicate = await prisma.user.findFirst({ where: { id: { not: person.id }, societyId: req.user!.societyId, role: person.role, phone } });
+    if (duplicate) return res.status(409).json({ error: `That phone number is already linked to another ${person.role.toLowerCase()} in this society` });
     res.json(await prisma.user.update({ where: { id: person.id }, data: { phone }, select: { id: true, name: true, phone: true } }));
   } catch (e) { next(e); }
 });

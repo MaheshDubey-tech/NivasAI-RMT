@@ -6,6 +6,7 @@ import WebSocket, { WebSocketServer } from "ws";
 import { z } from "zod";
 import { prisma } from "../lib/prisma";
 import { analyzeComplaint } from "../services/ai";
+import { clearPendingDispatch, getOutboundDispatchContext, outboundEnvStatus, triggerServiceOutboundCall } from "../services/outbound";
 import { createAssistantReply, hideAdminOnlyFields } from "../ai/assistant";
 import { confirmPreparedAction } from "../ai/tools";
 import type { SessionUser } from "../middleware/auth";
@@ -713,6 +714,112 @@ integrationsRouter.post("/voice/complaints", async (req, res, next) => {
       if (duplicate.residentId !== resident.id || duplicate.societyId !== resident.societyId) return res.status(409).json({ accepted: false, message: "This call could not be matched to its resident profile." });
       return res.status(200).json({ accepted: true, status: duplicate.status, message: "Your concern has already been submitted to your community team." });
     }
+    void triggerServiceOutboundCall(ticket.id, { reason: "voice_complaint" });
     res.status(201).json({ accepted: true, status: ticket.status, message: "Your concern has been submitted to your community team. They will review it and share updates through your resident account." });
+  } catch (error) { next(error); }
+});
+
+integrationsRouter.get("/voice/outbound/status", (_req, res) => {
+  res.json(outboundEnvStatus());
+});
+
+const outboundContextSchema = z.object({
+  phoneNumber: z.string().min(8).max(24).optional(),
+  callerPhone: z.string().min(8).max(24).optional(),
+});
+
+/** Called by the Sarvam Voice Agent "When the call starts" tool so one agent handles both inbound resident calls and outbound service dispatch calls. */
+integrationsRouter.post("/voice/outbound-context", async (req, res, next) => {
+  try {
+    if (!authorized(req)) return res.status(401).json({ error: "Voice integration is not configured" });
+    const input = outboundContextSchema.parse(req.body ?? {});
+    const rawPhone = input.phoneNumber ?? input.callerPhone ?? "";
+    const context = rawPhone ? await getOutboundDispatchContext(rawPhone) : null;
+    if (!context) {
+      return res.json({ mode: "inbound_resident", hasAssignment: false });
+    }
+    return res.json({
+      mode: "outbound_service_dispatch",
+      hasAssignment: true,
+      ticketId: context.ticketId,
+      ticketNumber: context.ticketNumber,
+      technicianName: context.technicianName,
+      department: context.department,
+      category: context.category,
+      issue: context.issue,
+      location: context.location,
+      priority: context.priority,
+      summary: context.summary,
+      description: context.description,
+      residentName: context.residentName,
+    });
+  } catch (error) { next(error); }
+});
+
+const outboundResultSchema = z.object({
+  ticketId: z.string().min(1).max(120).optional(),
+  phoneNumber: z.string().min(8).max(24).optional(),
+  callerPhone: z.string().min(8).max(24).optional(),
+  accepted: z.union([z.boolean(), z.string()]).optional(),
+  eta: z.string().trim().max(120).optional(),
+  notes: z.string().trim().max(1000).optional(),
+});
+
+/** Called by the Sarvam Voice Agent after briefing a service staff member on an outbound call. */
+integrationsRouter.post("/voice/outbound-result", async (req, res, next) => {
+  try {
+    if (!authorized(req)) return res.status(401).json({ error: "Voice integration is not configured" });
+    const input = outboundResultSchema.parse(req.body ?? {});
+    const rawPhone = input.phoneNumber ?? input.callerPhone ?? "";
+    const context = rawPhone ? await getOutboundDispatchContext(rawPhone) : null;
+    const targetTicketId = input.ticketId || context?.ticketId;
+    if (!targetTicketId) return res.status(404).json({ ok: false, message: "No matching dispatch ticket found." });
+
+    const ticket = await prisma.ticket.findUnique({ where: { id: targetTicketId }, select: { id: true, societyId: true, residentId: true, status: true, ticketNumber: true } });
+    if (!ticket) return res.status(404).json({ ok: false, message: "Ticket not found." });
+
+    const normalizedPhone = rawPhone ? normalizePhone(rawPhone) : null;
+    const authorities = normalizedPhone
+      ? await prisma.user.findMany({ where: { societyId: ticket.societyId, role: Role.AUTHORITY, phone: { not: null } }, select: { id: true, name: true, phone: true } })
+      : [];
+    const authority = authorities.find((item) => item.phone && normalizePhone(item.phone) === normalizedPhone)
+      ?? (context?.authorityId ? await prisma.user.findFirst({ where: { id: context.authorityId, societyId: ticket.societyId }, select: { id: true, name: true, phone: true } }) : null);
+    if (!authority) return res.status(403).json({ ok: false, message: "Service staff member not found for this ticket." });
+
+    const acceptedFlag = input.accepted === true || (typeof input.accepted === "string" && /^(true|yes|haan|han|ok|accepted|confirmed)$/i.test(input.accepted.trim()));
+    const nextStatus = acceptedFlag && ([TicketStatus.SUBMITTED, TicketStatus.UNDER_REVIEW, TicketStatus.ASSIGNED, TicketStatus.REOPENED] as TicketStatus[]).includes(ticket.status)
+      ? TicketStatus.IN_PROGRESS
+      : undefined;
+
+    const commentParts = [
+      acceptedFlag ? `${authority.name} confirmed via outbound AI call and will work on this issue.` : `Outbound AI dispatch call reached ${authority.name}.`,
+      input.eta ? `ETA: ${input.eta}.` : null,
+      input.notes ? input.notes : null,
+    ].filter(Boolean);
+
+    await prisma.$transaction(async (tx) => {
+      if (nextStatus) {
+        const activeAssignment = await tx.ticketAssignment.findFirst({ where: { ticketId: ticket.id, authorityId: authority.id, endedAt: null } });
+        if (!activeAssignment) {
+          await tx.ticketAssignment.create({ data: { ticketId: ticket.id, authorityId: authority.id, assignedBy: "sarvam-outbound" } });
+        }
+        await tx.ticket.update({ where: { id: ticket.id }, data: { status: nextStatus } });
+      }
+      await tx.ticketUpdate.create({ data: { ticketId: ticket.id, actorId: authority.id, status: nextStatus, comment: commentParts.join(" ").slice(0, 1000) } });
+      await tx.appNotification.create({
+        data: {
+          societyId: ticket.societyId,
+          userId: ticket.residentId,
+          ticketId: ticket.id,
+          type: "STATUS_UPDATE",
+          title: acceptedFlag ? "Service team notified" : "Complaint dispatch update",
+          body: acceptedFlag ? `${authority.name} has been briefed and confirmed work on your concern${input.eta ? ` (ETA: ${input.eta})` : ""}.` : `${authority.name} was contacted regarding your concern.`,
+          link: `/tickets/${ticket.id}`,
+        },
+      });
+    });
+
+    if (rawPhone) clearPendingDispatch(rawPhone);
+    res.json({ ok: true, status: nextStatus ?? ticket.status, message: "Dispatch update recorded." });
   } catch (error) { next(error); }
 });
