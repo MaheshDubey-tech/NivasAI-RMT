@@ -251,7 +251,7 @@ export async function triggerServiceOutboundCall(ticketId: string, options?: { a
       return { triggered: false, reason: "outbound_not_configured", missing: status.missing };
     }
 
-    const apiKey = process.env.SARVAM_OUTBOUND_API_KEY!.trim();
+    const apiKey = process.env.SARVAM_OUTBOUND_API_KEY!.trim().replace(/^Bearer\s+/i, "").replace(/^["']|["']$/g, "");
     const orgId = process.env.SARVAM_ORG_ID!.trim();
     const workspaceId = process.env.SARVAM_WORKSPACE_ID!.trim();
     const appId = process.env.SARVAM_OUTBOUND_APP_ID!.trim();
@@ -285,7 +285,7 @@ export async function triggerServiceOutboundCall(ticketId: string, options?: { a
     });
     const text = await response.text();
     if (!response.ok) {
-      console.error("Sarvam outbound call failed", { ticketId: ticket.id, status: response.status, body: text.slice(0, 300) });
+      console.error("Sarvam outbound call failed", { ticketId: ticket.id, status: response.status, keyLength: apiKey.length, keyPrefix: apiKey.slice(0, 4), body: text.slice(0, 300) });
       return { triggered: false, reason: "sarvam_error", status: response.status };
     }
     console.info("Sarvam outbound call triggered", { ticketId: ticket.id, authorityId: fallbackActorId, technicianName, isTestOverride: Boolean(testPhone), reason: options?.reason ?? "new_complaint", body: text.slice(0, 200) });

@@ -14,7 +14,7 @@ const analysisSchema = z.object({
   missingInformation: z.array(z.string().max(120)).max(8),
   followUpQuestions: z.array(z.string().max(240)).max(5),
   relatedTicketIds: z.array(z.string()).max(10),
-  recommendedNextAction: z.string().max(240),
+  recommendedNextAction: z.string().max(800),
 });
 
 export type Analysis = z.infer<typeof analysisSchema> & { provider: string; isFallback: boolean };
