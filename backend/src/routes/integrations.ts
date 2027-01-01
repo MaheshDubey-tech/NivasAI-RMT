@@ -6,7 +6,7 @@ import WebSocket, { WebSocketServer } from "ws";
 import { z } from "zod";
 import { prisma } from "../lib/prisma";
 import { analyzeComplaint } from "../services/ai";
-import { clearPendingDispatch, getOutboundDispatchContext, outboundEnvStatus, triggerServiceOutboundCall } from "../services/outbound";
+import { advanceDispatchAfterProviderResponse, clearPendingDispatch, confirmResidentSelectedSlot, getOutboundDispatchContext, outboundEnvStatus, triggerServiceOutboundCall } from "../services/outbound";
 import { createAssistantReply, hideAdminOnlyFields } from "../ai/assistant";
 import { confirmPreparedAction } from "../ai/tools";
 import type { SessionUser } from "../middleware/auth";
@@ -747,8 +747,25 @@ integrationsRouter.post("/voice/outbound-context", async (req, res, next) => {
     if (!context) {
       return res.json({ mode: "inbound_resident", hasAssignment: false });
     }
+    let openingLine = "";
+    let agentInstruction = "";
+    if (context.mode === "outbound_resident_update") {
+      if (context.outcome === "booked") {
+        openingLine = `Hello ${context.residentName}, this is Vrindavan Gardens calling back about your ${context.department} complaint at ${context.location}. Good news — ${context.availabilitySummary ?? `${context.technicianName} is available and assigned to your complaint`}.`;
+        agentInstruction = "THIS IS AN OUTBOUND CALLBACK TO THE RESIDENT WITH A CONFIRMED BOOKING. DO NOT ask for a new complaint. Immediately share openingLine, answer any quick question, thank them, and end the call. Do NOT call submit_nivas_phone_complaint.";
+      } else {
+        openingLine = `Hello ${context.residentName}, this is Vrindavan Gardens calling back about your ${context.department} complaint at ${context.location}. Right now our ${context.department} technicians are busy. Here is their next availability: ${context.availabilitySummary}. Does any of these times work for you?`;
+        agentInstruction = "THIS IS AN OUTBOUND CALLBACK TO THE RESIDENT WITH AVAILABILITY OPTIONS. DO NOT ask for a new complaint. Share openingLine clearly, ask which technician/time works for them, then call record_nivas_dispatch_response ONCE with accepted (true/false), eta (the chosen time), preferredProvider (the chosen technician name), and notes. Thank them and end the call.";
+      }
+    } else if (context.mode === "outbound_service_confirmation") {
+      openingLine = `Hello ${context.technicianName}, this is Vrindavan Gardens calling back to confirm the ${context.department} job for ${context.issue} at ${context.location}. The resident agreed to ${context.selectedSlot ?? "your suggested time"}. Please confirm this booking.`;
+      agentInstruction = "THIS IS A FINAL BOOKING CONFIRMATION CALL TO A TECHNICIAN. DO NOT ask for a complaint. Immediately speak openingLine, get a yes/no confirmation, call record_nivas_dispatch_response ONCE with accepted (true/false), eta, and notes, thank them, and end the call.";
+    } else {
+      openingLine = `Hello ${context.technicianName}, I am calling from Vrindavan Gardens regarding a ${context.priority} priority ${context.department} issue: ${context.issue} at ${context.location}. Are you available to take this job right now? If yes, what is your ETA? If not, when will you be available next?`;
+      agentInstruction = "THIS IS AN OUTBOUND DISPATCH CALL TO A SERVICE TECHNICIAN. DO NOT ask for a complaint. Immediately speak openingLine. Ask if they are available right now (ETA) or if not, when they are available next. Once they reply, call record_nivas_dispatch_response ONCE with accepted (true if available now, false if unavailable), eta (arrival time OR next available time), and brief notes. Thank them and end the call.";
+    }
     return res.json({
-      mode: "outbound_service_dispatch",
+      mode: context.mode,
       hasAssignment: true,
       ticketId: context.ticketId,
       ticketNumber: context.ticketNumber,
@@ -761,8 +778,13 @@ integrationsRouter.post("/voice/outbound-context", async (req, res, next) => {
       summary: context.summary,
       description: context.description,
       residentName: context.residentName,
-      openingLine: `Hello ${context.technicianName}, I am calling from Nivas Residency regarding a ${context.priority} priority ${context.department} issue: ${context.issue} at ${context.location}. Please confirm if you can attend to this and share your expected ETA.`,
-      agentInstruction: "THIS IS AN OUTBOUND DISPATCH CALL TO A SERVICE TECHNICIAN. DO NOT ask for a complaint. Immediately explain the issue, location, department, and priority, ask for confirmation and ETA, call record_nivas_dispatch_response, and end the call.",
+      attemptNumber: context.attemptNumber,
+      totalProviders: context.totalProviders,
+      outcome: context.outcome,
+      availabilitySummary: context.availabilitySummary,
+      selectedSlot: context.selectedSlot,
+      openingLine,
+      agentInstruction,
     });
   } catch (error) { next(error); }
 });
@@ -773,10 +795,11 @@ const outboundResultSchema = z.object({
   callerPhone: z.string().min(8).max(24).optional(),
   accepted: z.union([z.boolean(), z.string()]).optional(),
   eta: z.string().trim().max(120).optional(),
+  preferredProvider: z.string().trim().max(120).optional(),
   notes: z.string().trim().max(1000).optional(),
 });
 
-/** Called by the Sarvam Voice Agent after briefing a service staff member on an outbound call. */
+/** Called by the Sarvam Voice Agent after briefing a service staff member or calling back a resident. */
 integrationsRouter.post("/voice/outbound-result", async (req, res, next) => {
   try {
     if (!authorized(req)) return res.status(401).json({ error: "Voice integration is not configured" });
@@ -789,6 +812,28 @@ integrationsRouter.post("/voice/outbound-result", async (req, res, next) => {
     const ticket = await prisma.ticket.findUnique({ where: { id: targetTicketId }, select: { id: true, societyId: true, residentId: true, status: true, ticketNumber: true } });
     if (!ticket) return res.status(404).json({ ok: false, message: "Ticket not found." });
 
+    const acceptedFlag = input.accepted === true || (typeof input.accepted === "string" && /^(true|yes|haan|han|ok|accepted|confirmed|available)$/i.test(input.accepted.trim()));
+    console.info("Sarvam outbound result received", { ticketId: ticket.id, mode: context?.mode ?? "unknown", acceptedFlag, eta: input.eta ?? null, phoneSuffix: rawPhone ? rawPhone.replace(/\D/g, "").slice(-4) : "none" });
+
+    // Branch 1: Resident callback approving/declining a suggested future slot.
+    if (context?.mode === "outbound_resident_update") {
+      if (context.outcome === "booked") {
+        if (rawPhone) clearPendingDispatch(rawPhone);
+        return res.json({ ok: true, status: ticket.status, nextAction: "completed", message: "Resident notified of booking." });
+      }
+      const next = await confirmResidentSelectedSlot(ticket.id, rawPhone, acceptedFlag, input.preferredProvider, input.eta, input.notes);
+      await prisma.ticketUpdate.create({
+        data: {
+          ticketId: ticket.id,
+          actorId: ticket.residentId,
+          comment: acceptedFlag
+            ? `Resident approved slot${input.eta ? ` (${input.eta})` : ""}${next.providerName ? ` with ${next.providerName}` : ""}. Calling technician to confirm.`
+            : "Resident declined the proposed technician timings.",
+        },
+      });
+      return res.json({ ok: true, status: ticket.status, ...next });
+    }
+
     const normalizedPhone = rawPhone ? normalizePhone(rawPhone) : null;
     const authorities = normalizedPhone
       ? await prisma.user.findMany({ where: { societyId: ticket.societyId, role: Role.AUTHORITY, phone: { not: null } }, select: { id: true, name: true, phone: true } })
@@ -798,14 +843,15 @@ integrationsRouter.post("/voice/outbound-result", async (req, res, next) => {
     if (!authority) return res.status(403).json({ ok: false, message: "Service staff member not found for this ticket." });
 
     const technicianLabel = context?.technicianName ?? authority.name;
-    const acceptedFlag = input.accepted === true || (typeof input.accepted === "string" && /^(true|yes|haan|han|ok|accepted|confirmed)$/i.test(input.accepted.trim()));
     const nextStatus = acceptedFlag && ([TicketStatus.SUBMITTED, TicketStatus.UNDER_REVIEW, TicketStatus.ASSIGNED, TicketStatus.REOPENED] as TicketStatus[]).includes(ticket.status)
       ? TicketStatus.IN_PROGRESS
       : undefined;
 
     const commentParts = [
-      acceptedFlag ? `${technicianLabel} confirmed via outbound AI call and will work on this issue.` : `Outbound AI dispatch call reached ${technicianLabel}.`,
-      input.eta ? `ETA: ${input.eta}.` : null,
+      context?.mode === "outbound_service_confirmation"
+        ? (acceptedFlag ? `${technicianLabel} confirmed the scheduled booking.` : `${technicianLabel} could not confirm the scheduled booking.`)
+        : (acceptedFlag ? `${technicianLabel} is available and confirmed work on this issue.` : `${technicianLabel} is currently unavailable.`),
+      input.eta ? (acceptedFlag ? `ETA: ${input.eta}.` : `Next available: ${input.eta}.`) : null,
       input.notes ? input.notes : null,
     ].filter(Boolean);
 
@@ -827,14 +873,16 @@ integrationsRouter.post("/voice/outbound-result", async (req, res, next) => {
           userId: ticket.residentId,
           ticketId: ticket.id,
           type: "STATUS_UPDATE",
-          title: acceptedFlag ? "Service team notified" : "Complaint dispatch update",
-          body: acceptedFlag ? `${technicianLabel} has been briefed and confirmed work on your concern${input.eta ? ` (ETA: ${input.eta})` : ""}.` : `${technicianLabel} was contacted regarding your concern.`,
+          title: acceptedFlag ? "Service team confirmed" : "Checking another technician",
+          body: acceptedFlag
+            ? `${technicianLabel} confirmed work on your concern${input.eta ? ` (ETA: ${input.eta})` : ""}.`
+            : `${technicianLabel} is unavailable${input.eta ? ` (next available: ${input.eta})` : ""}. Checking the next available technician.`,
           link: `/tickets/${ticket.id}`,
         },
       });
     });
 
-    if (rawPhone) clearPendingDispatch(rawPhone);
-    res.json({ ok: true, status: nextStatus ?? ticket.status, message: "Dispatch update recorded." });
+    const transition = await advanceDispatchAfterProviderResponse(ticket.id, rawPhone, acceptedFlag, input.eta, input.notes);
+    res.json({ ok: true, status: nextStatus ?? ticket.status, ...transition });
   } catch (error) { next(error); }
 });
